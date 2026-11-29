@@ -11,7 +11,7 @@ function load(n) {
   if (!existsSync(f)) return null;
   const m = new Map();
   for (const l of readFileSync(f, 'utf8').split('\n')) {
-    if (!l) continue;
+    if (!l || !'wair'.includes(l[0]) || l[1] !== ' ') continue;
     const k = l[0];
     if (k === 'w') { m.set('w ' + l.slice(2), ''); continue; }
     // the method's name ends at the first ") " (a signature's closing parenthesis) or at the last space

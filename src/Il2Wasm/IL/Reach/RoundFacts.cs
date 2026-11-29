@@ -32,21 +32,30 @@ public sealed class RoundFacts
     public readonly Dictionary<MethodDesc, MethodDesc[]> Implementations;
     /// <summary>Each method's value at every return the constant propagation saw run.</summary>
     public readonly Dictionary<MethodDesc, Val> Returns;
-    readonly string _fingerprint;
+    string _fingerprint;
 
     public RoundFacts(HashSet<FieldDesc> written, Dictionary<MethodDesc, Val[]> args, HashSet<MethodDesc> indirect, Dictionary<MethodDesc, MethodDesc[]> impls, Dictionary<MethodDesc, Val> returns)
     {
         WrittenStatics = written; Args = args; Indirect = indirect; Implementations = impls; Returns = returns;
-        // (a round's facts, as text in a fixed order: two rounds that proved the same have the same)
+        _fingerprint = Fingerprint();
+        if (Environment.GetEnvironmentVariable("IL2WASM_IL_ROUNDS_DUMP") is { Length: > 0 } dump) System.IO.File.WriteAllText(dump + "." + s_dumps++, _fingerprint);
+    }
+
+    /// <summary>The facts as text in a fixed order: two rounds that proved the same have the same.</summary>
+    string Fingerprint()
+    {
+        var written = WrittenStatics; var args = Args; var indirect = Indirect; var impls = Implementations; var returns = Returns;
         var parts = new List<string>();
         parts.AddRange(written.Select(f => "w " + f));
         parts.AddRange(args.Where(a => !indirect.Contains(a.Key)).Select(a => "a " + a.Key + " " + string.Join(",", a.Value)));
         parts.AddRange(impls.Select(i => "i " + i.Key + " " + string.Join(",", i.Value.Select(x => x.ToString()).OrderBy(x => x, StringComparer.Ordinal))));
         parts.AddRange(returns.Where(r => r.Value.State != Val.S.Bottom).Select(r => "r " + r.Key + " " + r.Value));
         parts.Sort(StringComparer.Ordinal);
-        _fingerprint = string.Join("\n", parts);
-        if (Environment.GetEnvironmentVariable("IL2WASM_IL_ROUNDS_DUMP") is { Length: > 0 } dump) System.IO.File.WriteAllText(dump + "." + s_dumps++, _fingerprint);
+        return string.Join("\n", parts);
     }
+
+    /// <summary>After the facts were adjusted in place (Lower/Converge.cs).</summary>
+    internal void Refingerprint() => _fingerprint = Fingerprint();
 
     static int s_dumps;
 

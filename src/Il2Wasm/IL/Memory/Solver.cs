@@ -168,6 +168,17 @@ public sealed class Solver
     /// <summary>A method that only throws (no return in its body: a throw helper).</summary>
     bool NeverReturns(MethodDesc m) => _units.TryGetValue(m, out var u) && u?.Summary is { MayReturn: false };
 
+    /// <summary>The methods reached with their summaries, in reach order (the convergence rounds merge these).</summary>
+    public IEnumerable<(MethodDesc Method, MethodSummary Summary)> ReachedSummaries()
+    {
+        foreach (var m in _order) if (_units[m] is { Summary: { } s }) yield return (m, s);
+    }
+    public List<TypeDesc> ConstructedList => _constructed;
+    public List<MethodDesc> SlotList => _slots;
+    /// <summary>The methods lowering took from the reach phase or imported itself.</summary>
+    public HashSet<MethodDesc> LoweredSet() { var r = new HashSet<MethodDesc>(_taken); r.UnionWith(_late); return r; }
+    public HashSet<MethodDesc> ReachedSet() { var r = new HashSet<MethodDesc>(); foreach (var m in _order) if (_units[m] is { Summary: not null }) r.Add(m); return r; }
+
     /// <summary>A method lowering reached and imported itself.</summary>
     public void Late(ImportedMethod u)
     {
