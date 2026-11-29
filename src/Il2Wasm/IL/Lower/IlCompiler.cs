@@ -1486,6 +1486,7 @@ public sealed partial class IlCompiler
         if (Environment.GetEnvironmentVariable("IL2WASM_IL_TYPE_IDS") is { Length: > 0 } idsFile)
             System.IO.File.WriteAllLines(idsFile, _types.Select((t, i) => $"{_finalIds[i]}\t{t}").OrderBy(l => int.Parse(l.AsSpan(0, l.IndexOf('\t')))));
 
+PhaseLog.Mark("   gl ids");
         // dispatch stubs: a switch on the receiver's type id over the constructed types
         foreach (var (slot, f) in _stubs)
         {
@@ -1506,6 +1507,7 @@ public sealed partial class IlCompiler
             if (Environment.GetEnvironmentVariable("IL2WASM_IL_TRACE_DISPATCH") == "1") { e.Get(tid); e.Get(0); e.Load(WOp.I32Load); e.Get(0); e.Call(TraceImport); }
             e.Op(WOp.Unreachable);
         }
+PhaseLog.Mark("   gl stubs");
         // type tests: the constructed types that cast to the target (an unbox test: the boxes of the same element type)
         foreach (var (t, f, unbox) in _isinst.Select(p => (p.Key, p.Value, false)).Concat(_unboxTest.Select(p => (p.Key, p.Value, true))).ToList())
         {
@@ -1518,6 +1520,7 @@ public sealed partial class IlCompiler
             EmitIdTest(e, tid, ids);
             e.If(ValType.I32); e.Get(0); e.Else(); e.I32(0); e.End();
         }
+PhaseLog.Mark("   gl type tests");
         // destroy: each constructed type's references released, then its memory freed, inside the depth queue's
         // prologue and epilogue (DestroyDepth.cs)
         {
@@ -1568,6 +1571,7 @@ public sealed partial class IlCompiler
             EmitDestroySwitch(e, tid, _constructedOrder.Select(x => (Final(x), IsLeafDestroy(x), (Action)(() => Case(x)))).ToList(), _types.Count + 2);
             e.Call(_destroyDone!); // (no case: as one)
         }
+PhaseLog.Mark("   gl destroy");
         // retain_contents: each constructed type's references counted (an object copied whole: MemberwiseClone)
         if (Rt.RetainContentsIfMade is { } rcf)
         {
@@ -1604,10 +1608,12 @@ public sealed partial class IlCompiler
                 e.Op(WOp.Return); e.End();
             }
         }
+PhaseLog.Mark("   gl retain_contents");
         // the type name table, in final id order
         _typeNamesByFinal = new string[_types.Count + 2];
         foreach (var t in _types) { if (IsReflectable(t)) _typeNamesByFinal[Final(t)] = TypeName(t); byFinal[Final(t)] = t; }
         EmitTypeTables(Final, _types.Count + 2, byFinal);
+PhaseLog.Mark("   gl type tables");
         EmitFieldPlans(Final);
         EmitArrayFns(Final);
         // (the cycle groups' fallback: only when some type is cycle-capable, Lower/Groups.cs)
@@ -1616,6 +1622,7 @@ public sealed partial class IlCompiler
         EmitThreadsLate(); // (the threaded build: atomic counts, Threads.cs)
         EmitDelegateSupport();
         EmitCreateInstance(Final);
+PhaseLog.Mark("   gl delegates etc");
         EmitAssemblyTables(Final);
     }
 
