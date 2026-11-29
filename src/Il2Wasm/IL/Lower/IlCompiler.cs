@@ -366,8 +366,8 @@ public sealed partial class IlCompiler
     string CacheText()
     {
         if (Facts.Cache is not { } k) return "";
-        var t = $"; dispatch pairs {ImplCalls}, kept {ImplHits}, none {ImplNull}; imports kept {k.Hits}, made {k.Misses}; pure calls: memo {Il2Wasm.IL.Reach.PureCalls.MemoHits}, local {Il2Wasm.IL.Reach.PureCalls.LocalHits}, run {Il2Wasm.IL.Reach.PureCalls.Runs} ({Il2Wasm.IL.Reach.PureCalls.TaintedRuns} tainted)"; Il2Wasm.IL.Reach.PureCalls.MemoHits = Il2Wasm.IL.Reach.PureCalls.LocalHits = Il2Wasm.IL.Reach.PureCalls.Runs = Il2Wasm.IL.Reach.PureCalls.TaintedRuns = 0; ImplCalls = ImplHits = ImplNull = 0;
-        k.Hits = 0; k.Misses = 0;
+        var t = $"; dispatch pairs {ImplCalls}, kept {ImplHits}, none {ImplNull}; imports kept {k.Hits}, made {k.Misses} (new {k.NoEntry}; first changed read: {string.Join(", ", k.MissBy.OrderBy(x => x.Key).Select(x => x.Key + " " + x.Value))}); pure calls: memo {Il2Wasm.IL.Reach.PureCalls.MemoHits}, local {Il2Wasm.IL.Reach.PureCalls.LocalHits}, run {Il2Wasm.IL.Reach.PureCalls.Runs} ({Il2Wasm.IL.Reach.PureCalls.TaintedRuns} tainted)"; Il2Wasm.IL.Reach.PureCalls.MemoHits = Il2Wasm.IL.Reach.PureCalls.LocalHits = Il2Wasm.IL.Reach.PureCalls.Runs = Il2Wasm.IL.Reach.PureCalls.TaintedRuns = 0; ImplCalls = ImplHits = ImplNull = 0;
+        k.Hits = 0; k.Misses = 0; k.NoEntry = 0; k.MissBy.Clear();
         return t;
     }
 

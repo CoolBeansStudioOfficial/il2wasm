@@ -22,6 +22,9 @@ public sealed class ImportCache
 
     readonly Dictionary<MethodDesc, Entry> _entries = new();
     public int Hits, Misses;
+    /// <summary>Per kind of read ('a' argument, 'r' return, 'f' field, 'w' written, 'p' preinit, 'x' reached, 'c' constructed, 'i' implementations), how many misses it was the first changed read of (the rounds' trace).</summary>
+    public readonly Dictionary<char, int> MissBy = new();
+    public int NoEntry;
 
     internal void Put(MethodDesc m, List<(char, object, int, string)> reads, ImportFacts? facts, Il2Wasm.IL.Memory.MethodSummary summary)
     {
@@ -42,9 +45,9 @@ public sealed class ImportCache
     /// <summary>The kept import, when the facts answer every read it made as before.</summary>
     internal (ImportFacts? Facts, Il2Wasm.IL.Memory.MethodSummary Summary)? Hit(MethodDesc m, RoundFacts facts)
     {
-        if (!_entries.TryGetValue(m, out var e)) { Misses++; return null; }
+        if (!_entries.TryGetValue(m, out var e)) { Misses++; NoEntry++; return null; }
         foreach (var (kind, key, index, answer) in e.Reads)
-            if (facts.Answer(kind, key, index) != answer) { Misses++; return null; }
+            if (facts.Answer(kind, key, index) != answer) { Misses++; MissBy[kind] = MissBy.GetValueOrDefault(kind) + 1; return null; }
         Hits++;
         return (e.Facts, e.Summary);
     }
