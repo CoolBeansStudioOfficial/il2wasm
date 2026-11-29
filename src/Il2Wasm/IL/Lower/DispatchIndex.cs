@@ -21,7 +21,12 @@ public sealed class DispatchIndex
     {
         readonly Dictionary<TypeDesc, TypeDesc[]?> _of = new();
         readonly Dictionary<(TypeDesc, TypeDesc), bool> _casts = new();
+        /// <summary>The cast memo stops growing here (memory: each entry is two references and a bool in a dictionary).</summary>
+        const int s_castCap = 3_000_000;
         static readonly bool s_noCastMemo = Environment.GetEnvironmentVariable("IL2WASM_NO_CAST_MEMO") == "1";
+
+        public int CastsKept { get { lock (_casts) return _casts.Count; } }
+        public int ImplicitOwners;
 
         /// <summary>a.CanCastTo(b), kept for the rounds of the compilation (a function of the two types).</summary>
         public bool CanCast(TypeDesc a, TypeDesc b)
@@ -32,7 +37,7 @@ public sealed class DispatchIndex
                 if (_casts.TryGetValue((a, b), out var r)) return r;
             }
             bool v = a.CanCastTo(b);
-            lock (_casts) _casts[(a, b)] = v;
+            lock (_casts) { if (_casts.Count < s_castCap) _casts[(a, b)] = v; }
             return v;
         }
 
