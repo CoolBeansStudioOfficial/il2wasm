@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Internal.TypeSystem;
 using Il2Wasm.Wasm;
+using Il2Wasm.IL.Lower.Preinit;
 
 namespace Il2Wasm.IL.Lower;
 
@@ -41,54 +42,6 @@ public sealed partial class IlCompiler
     }
 
 
-    /// <summary>The iteration of the facts is not monotone: a fact a round proved (an argument constant, a field's type)
-    /// can be given up by the next one and proved again by the one after it, a chain of calls passing the value on one
-    /// step a round (hello: ArgumentException._paramName through ThrowNullOrEmptyException's arguments). A fact that went
-    /// from more to less precise after having gained precision is held at the weaker value from then on, so each fact
-    /// changes finitely often and the iteration ends; the facts stay sound (weaker is always sound).</summary>
-    sealed class Hysteresis
-    {
-        readonly HashSet<(object, int)> _gained = [];
-        readonly Dictionary<(object, int), Il2Wasm.IL.Reach.Val> _frozen = new();
-        readonly HashSet<FieldDesc> _gainedW = [], _frozenW = [];
-        public int Frozen => _frozen.Count + _frozenW.Count;
-        static readonly bool s_off = Environment.GetEnvironmentVariable("IL2WASM_IL_CONVERGE_NOHYST") == "1";
-
-        Il2Wasm.IL.Reach.Val One((object, int) key, Il2Wasm.IL.Reach.Val old, bool hadOld, Il2Wasm.IL.Reach.Val nw)
-        {
-            if (_frozen.TryGetValue(key, out var fz)) { nw = Il2Wasm.IL.Reach.Val.Meet(nw, fz); _frozen[key] = nw; return nw; }
-            if (!hadOld || old.Equals(nw)) return nw;
-            var m = Il2Wasm.IL.Reach.Val.Meet(old, nw);
-            if (m.Equals(old)) { _gained.Add(key); return nw; }          // (nw is more precise)
-            if (_gained.Contains(key)) { _frozen[key] = m; return m; }    // (given up after a gain: held)
-            return nw;
-        }
-
-        public void Adjust(Il2Wasm.IL.Reach.RoundFacts prev, Il2Wasm.IL.Reach.RoundFacts nf)
-        {
-            if (s_off) return;
-            foreach (var (m, arr) in nf.Args)
-            {
-                prev.Args.TryGetValue(m, out var p);
-                for (int i = 0; i < arr.Length; i++) arr[i] = One((m, i), p != null && i < p.Length ? p[i] : default, p != null && i < p.Length, arr[i]);
-            }
-            foreach (var m in nf.Returns.Keys.ToList())
-            {
-                bool had = prev.Returns.TryGetValue(m, out var old);
-                nf.Returns[m] = One((m, -1), old, had, nf.Returns[m]);
-            }
-            foreach (var f in nf.Fields.Keys.ToList())
-            {
-                bool had = prev.Fields.TryGetValue(f, out var old);
-                nf.Fields[f] = One((f, -2), old, had, nf.Fields[f]);
-            }
-            foreach (var f in prev.WrittenStatics) if (!nf.WrittenStatics.Contains(f)) _gainedW.Add(f);
-            foreach (var f in nf.WrittenStatics) if (!prev.WrittenStatics.Contains(f) && _gainedW.Contains(f)) _frozenW.Add(f);
-            nf.WrittenStatics.UnionWith(_frozenW);
-            nf.Refingerprint();
-        }
-    }
-
     static bool SameFacts(Il2Wasm.IL.Reach.RoundFacts a, Il2Wasm.IL.Reach.RoundFacts b) => a.SameAs(b) && FieldsText(a) == FieldsText(b);
 
     /// <summary>One round of reach alone from the facts: the facts the program reached gives.</summary>
@@ -99,8 +52,10 @@ public sealed partial class IlCompiler
         s._seedMethods = st.Seeds; s._seedTypes = st.SeedTypes;
         s.ReachPhase(entry);
         var sv = s._solver!;
+        var owners = new HashSet<TypeDesc>(sv.InitializedTypes());
         foreach (var (m, sum) in sv.ReachedSummaries())
-            if (st.Taken.Contains(m) || !st.Reached.Contains(m)) s.Facts.Merge(sum);
+            if (st.Taken.Contains(m) || !st.Reached.Contains(m)) { s.Facts.Merge(sum); foreach (var sf in sum.StaticsRead) owners.Add(sf.OwningType); foreach (var c in sum.Calls) if (c.Signature.IsStatic) owners.Add(c.OwningType); }
+            else if (Environment.GetEnvironmentVariable("IL2WASM_IL_CONVERGE_KEY3") is { Length: > 0 } k3 && sum.StaticsRead.Any(f => f.OwningType.ToString()!.Contains(k3))) Console.Error.WriteLine($"not merged but reads statics of {k3}: {m}");
         if (Environment.GetEnvironmentVariable("IL2WASM_IL_CONVERGE_KEY") is { Length: > 0 } key)
             foreach (var (m, sum) in sv.ReachedSummaries())
             {
@@ -110,7 +65,8 @@ public sealed partial class IlCompiler
                     if (f.ToString()!.Contains(key)) Console.Error.WriteLine($"key round {round}: {m} stores {f} = {v}{(addr ? " (address)" : "")}{(st.Taken.Contains(m) || !st.Reached.Contains(m) ? "" : " [not merged]")}");
             }
         foreach (var m in st.Indirect) s.Facts.MarkIndirect(m);
-        var cons = sv.ConstructedList;
+        var cons = new List<TypeDesc>(sv.ConstructedList);
+        s.PreinitFactEdges(owners, cons);
         var idx = new DispatchIndex(s._dispatchDefs);
         var impls = new Dictionary<MethodDesc, MethodDesc[]>();
         foreach (var slot in sv.SlotList)
@@ -130,7 +86,6 @@ public sealed partial class IlCompiler
         Warnings.AddRange(r0.Warnings);
         var facts = r0.Facts.Close(r0.SlotImplementations(), r0._constructedOrder);
         var st = Capture(r0, facts);
-        var hyst = new Hysteresis();
         if (trace) Console.Error.WriteLine($"converge: round 0 (whole): {r0._functions.Count} methods, {facts}, at {PhaseLog.Stamp} s");
         r0 = null;
         int round = 1, wholes = 0;
@@ -140,11 +95,10 @@ public sealed partial class IlCompiler
             for (; round < ConvergeBound; round++)
             {
                 var nf = ReachOnly(round, entry, facts, st);
-                hyst.Adjust(facts, nf);
                 bool same = SameFacts(nf, facts);
                 reachOnly++;
                 if (Environment.GetEnvironmentVariable("IL2WASM_IL_CONVERGE_DUMP") is { Length: > 0 } dump) System.IO.File.WriteAllText(dump + "." + round, FieldsText(nf));
-                if (trace) Console.Error.WriteLine($"converge: round {round} (reach only): {nf}{(same ? " (fixed point)" : "")} [held {hyst.Frozen}]{CacheText()} at {PhaseLog.Stamp} s");
+                if (trace) Console.Error.WriteLine($"converge: round {round} (reach only): {nf}{(same ? " (fixed point)" : "")}{CacheText()} at {PhaseLog.Stamp} s");
                 facts = nf;
                 if (same) break;
             }
@@ -154,7 +108,6 @@ public sealed partial class IlCompiler
             w.Facts.Previous = facts; w._seedMethods = st.Seeds; w._seedTypes = st.SeedTypes;
             w.Reach(entry);
             var wf = w.Facts.Close(w.SlotImplementations(), w._constructedOrder);
-            hyst.Adjust(facts, wf);
             if (Environment.GetEnvironmentVariable("IL2WASM_IL_CONVERGE_DUMP") is { Length: > 0 } dump2) System.IO.File.WriteAllText(dump2 + "." + round, FieldsText(wf));
             bool settled = SameFacts(wf, facts);
             if (trace) Console.Error.WriteLine($"converge: round {round} (whole): {w._functions.Count} methods, {wf}{(settled ? " (settled)" : "")}{CacheText()} at {PhaseLog.Stamp} s");
@@ -185,4 +138,68 @@ public sealed partial class IlCompiler
         FinalTypes = last.FinalTypeMap(); FinalEscape = last._escape;
         return bytes;
     }
+}
+
+public sealed partial class IlCompiler
+{
+    /// <summary>What lowering adds to the facts when it makes the static block of a type with a preinitialized
+    /// constructor (Preinit/Emit.cs RegisterPreinit): the types of the objects the constructor left in data are
+    /// constructed, and each of their tracked fields has the stored value. The reach-only rounds see these as edges: for
+    /// each type whose constructor a reached method may start (the solver's initialized types).</summary>
+    internal void PreinitFactEdges(HashSet<TypeDesc> owners, List<TypeDesc> constructed)
+    {
+        if (PreinitOff) return;
+        var have = new HashSet<TypeDesc>(constructed);
+        var seen = new HashSet<PObj>(ReferenceEqualityComparer.Instance);
+        foreach (var t in owners)
+        {
+            if (t is not MetadataType { HasStaticConstructor: true } mt) continue;
+            var res = PreMgr.Scan(mt);
+            if (Environment.GetEnvironmentVariable("IL2WASM_IL_CONVERGE_KEY2") is { Length: > 0 } k2 && mt.ToString()!.Contains(k2)) Console.Error.WriteLine($"reach-only preinit {mt}: ok {res.Ok} why {res.Why}");
+            if (!res.Ok || res.Statics == null) continue;
+            var prev = Facts.Previous;
+            bool refused = false;
+            if (prev != null)
+                foreach (var (f, v) in res.Statics)
+                    if (v != null && Il2Wasm.IL.Ir.Kinds.Counted(f.FieldType) && prev.Written(f)) { refused = true; break; }
+            if (refused) continue;
+            var found = new List<PObj>();
+            bool bad = false;
+            void Walk(object? v)
+            {
+                if (bad) return;
+                switch (v)
+                {
+                    case float fl when float.IsNaN(fl): bad = true; return;
+                    case double db when double.IsNaN(db): bad = true; return;
+                    case PStruct st: foreach (var x in st.F.Values) Walk(x); return;
+                    case PObj o:
+                        if (!seen.Add(o)) return;
+                        found.Add(o);
+                        switch (o)
+                        {
+                            case PTypeObj: bad = true; break;
+                            case PCls c: foreach (var x in c.F.Values) Walk(x); break;
+                            case PArr a: foreach (var x in a.E) Walk(x); break;
+                            case PBox b: Walk(b.V); break;
+                        }
+                        return;
+                }
+            }
+            foreach (var v in res.Statics.Values) Walk(v);
+            if (bad) continue;
+            foreach (var o in found)
+                switch (o)
+                {
+                    case PCls c:
+                        if (have.Add(c.Type)) constructed.Add(c.Type);
+                        if (!s_noPreinitFactsC)
+                            foreach (var (f, v) in c.F)
+                                if (Il2Wasm.IL.Reach.RoundFacts.FieldTracked(f) && PreMgr.ValOf(v, f.FieldType) is { } fv) Facts.NotePreinitStore(f, fv);
+                        break;
+                    case PArr a: if (have.Add(a.Type)) constructed.Add(a.Type); break;
+                }
+        }
+    }
+    static readonly bool s_noPreinitFactsC = Environment.GetEnvironmentVariable("IL2WASM_NO_PREINIT_FACTS") == "1";
 }

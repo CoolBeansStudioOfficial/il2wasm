@@ -32,6 +32,7 @@ public sealed partial class IlCompiler
 
     static readonly bool s_noWrittenCheck = Environment.GetEnvironmentVariable("IL2WASM_NO_PREINIT_WRITTEN_CHECK") == "1";
     static readonly bool s_noPreinitInline = Environment.GetEnvironmentVariable("IL2WASM_NO_PREINIT_INLINE") == "1";
+    static readonly string? s_keyTrace = Environment.GetEnvironmentVariable("IL2WASM_IL_CONVERGE_KEY") is { Length: > 0 } kt ? kt : null;
     static readonly bool s_noPreinitFacts = Environment.GetEnvironmentVariable("IL2WASM_NO_PREINIT_FACTS") == "1";
     static readonly bool s_preinitStats = Environment.GetEnvironmentVariable("IL2WASM_PREINIT_STATS") == "1";
 
@@ -131,6 +132,7 @@ public sealed partial class IlCompiler
             {
                 case PCls c:
                     Constructed(c.Type);
+                    if (s_keyTrace != null && c.Type.ToString()!.Contains(s_keyTrace)) Console.Error.WriteLine($"preinit object {c.Type} of the statics of {t} (final {FinalRound})");
                     if (!s_noPreinitFacts)
                         foreach (var (f, v) in c.F)
                             if (RoundFacts.FieldTracked(f) && PreMgr.ValOf(v, f.FieldType) is { } fv) Facts.NotePreinitStore(f, fv);

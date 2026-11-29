@@ -174,6 +174,7 @@ public sealed class Solver
         foreach (var m in _order) if (_units[m] is { Summary: { } s }) yield return (m, s);
     }
     public List<TypeDesc> ConstructedList => _constructed;
+    public IEnumerable<TypeDesc> InitializedTypes() => _initialized.ToList();
     public List<MethodDesc> SlotList => _slots;
     /// <summary>The methods lowering took from the reach phase or imported itself.</summary>
     public HashSet<MethodDesc> LoweredSet() { var r = new HashSet<MethodDesc>(_taken); r.UnionWith(_late); return r; }
