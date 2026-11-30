@@ -61,7 +61,7 @@ const probes = (which.length ? which : ['native', 'managed']).filter((p) => ['na
 const only = process.argv.includes('--checked-only') ? ['checked'] : process.argv.includes('--shipped-only') ? ['shipped'] : ['shipped', 'checked'];
 let failed = 0;
 for (const name of probes) {
-  const proj = { native: 'PInvokeProbe', managed: 'PackagesProbe', json: 'JsonProbe', stj: 'SysJsonProbe', markdig: 'MarkdigProbe', di: 'DiProbe', diopen: 'DiOpenProbe' }[name];
+  const proj = { native: 'PInvokeProbe', managed: 'PackagesProbe', json: 'JsonProbe', stj: 'SysJsonProbe', markdig: 'MarkdigProbe', di: 'DiProbe', csv: 'CsvProbe', diopen: 'DiOpenProbe' }[name];
   const probe = join(root, 'tests', 'Packages', proj);
   const dir = join(out, 'run-' + name);
   mkdirSync(dir, { recursive: true });
