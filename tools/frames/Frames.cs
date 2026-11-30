@@ -39,6 +39,11 @@ static class Frames
             "strings" => Strings,
             "tree" => Tree,
             "bigdrop" => BigDrop,
+            // (churn taken apart, for tools/frames.mjs churn-gen churn-new churn-add churn-upd: the phases of the scene)
+            "churn-gen" => ChurnGen,
+            "churn-new" => ChurnNew,
+            "churn-add" => ChurnAdd,
+            "churn-upd" => ChurnUpd,
             _ => throw new ArgumentException("no scene " + scene),
         };
         const int warm = 1000, frames = 6000;
@@ -74,6 +79,58 @@ static class Frames
         }
         s_particles.RemoveRange(w, s_particles.Count - w);
         return sum + s_particles.Count;
+    }
+
+    // churn's phases, each alone. gen: the generator's work for the particles of a frame (six numbers each), nothing allocated.
+    static long ChurnGen(int f)
+    {
+        int born = 300 + (int)(Next() % 200);
+        long sum = 0;
+        for (int i = 0; i < born; i++)
+            sum += (long)(Next() % 640) + Next() % 480 + (int)(Next() % 7) - 3 + (int)(Next() % 7) - 3 + 20 + (int)(Next() % 60) + s_words[Next() & 15].Length;
+        return sum;
+    }
+
+    // new: the particles made and dropped at once (the allocation, the initialization, the free of each; no list)
+    static long ChurnNew(int f)
+    {
+        int born = 300 + (int)(Next() % 200);
+        long sum = 0;
+        for (int i = 0; i < born; i++)
+        {
+            var p = new Particle { X = Next() % 640, Y = Next() % 480, Vx = (int)(Next() % 7) - 3, Vy = (int)(Next() % 7) - 3, Life = 20 + (int)(Next() % 60), Tag = s_words[Next() & 15] };
+            sum += p.Life;
+        }
+        return sum;
+    }
+
+    // add: the particles made, added to the list, and the list cleared at the end of the frame (the frees as one bulk)
+    static List<Particle> s_phase = new();
+    static long ChurnAdd(int f)
+    {
+        int born = 300 + (int)(Next() % 200);
+        for (int i = 0; i < born; i++)
+            s_phase.Add(new Particle { X = Next() % 640, Y = Next() % 480, Vx = (int)(Next() % 7) - 3, Vy = (int)(Next() % 7) - 3, Life = 20 + (int)(Next() % 60), Tag = s_words[Next() & 15] });
+        long sum = s_phase.Count;
+        s_phase.RemoveRange(0, s_phase.Count);
+        return sum;
+    }
+
+    // upd: churn's update loop over 20,000 particles that all live on (the list read, three fields updated, the element stored back)
+    static long ChurnUpd(int f)
+    {
+        if (s_phase.Count == 0)
+            for (int i = 0; i < 20000; i++) s_phase.Add(new Particle { X = Next() % 640, Y = Next() % 480, Vx = (int)(Next() % 7) - 3, Vy = (int)(Next() % 7) - 3, Life = int.MaxValue, Tag = s_words[Next() & 15] });
+        long sum = 0;
+        int w = 0;
+        for (int i = 0; i < s_phase.Count; i++)
+        {
+            var p = s_phase[i];
+            p.X += p.Vx; p.Y += p.Vy; p.Vy += 0.1f;
+            if (--p.Life > 0) { s_phase[w++] = p; sum += p.Tag.Length; }
+        }
+        s_phase.RemoveRange(w, s_phase.Count - w);
+        return sum + s_phase.Count;
     }
 
     // collections
