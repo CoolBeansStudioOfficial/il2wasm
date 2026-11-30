@@ -57,7 +57,7 @@ if (needNative && !existsSync(join(feed, `il2wasm.samples.nativelib.${version}.n
 // 3. the probes: the oracle under .NET, then il2wasm-il from the project file, checked and as shipped
 const lines = (t) => t.replaceAll('\r\n', '\n');
 const which = process.argv.slice(2).filter((a) => !a.startsWith('--'));
-const probes = (which.length ? which : ['native', 'managed']).filter((p) => ['native', 'managed', 'json', 'stj', 'markdig', 'di', 'diopen'].includes(p));
+const probes = (which.length ? which : ['native', 'managed']).filter((p) => ['native', 'managed', 'json', 'stj', 'markdig', 'di', 'diopen', 'csv'].includes(p));
 const only = process.argv.includes('--checked-only') ? ['checked'] : process.argv.includes('--shipped-only') ? ['shipped'] : ['shipped', 'checked'];
 let failed = 0;
 for (const name of probes) {
