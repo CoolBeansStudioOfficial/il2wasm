@@ -38,7 +38,12 @@ public static class Ownership
         || n.Kind == VK.Ptr && n.Op == Opc.RefAnyVal
         // (a byref field's load, a span's _reference: the address it holds is into what the span keeps)
         || n.Kind == VK.Ptr && n.Op == Opc.LdFld && n.X is Internal.TypeSystem.FieldDesc { FieldType: Internal.TypeSystem.ByRefType }
-        || n.Kind == VK.I32 && n.Op == Opc.Call && IsAddressOf(n);
+        || n.Kind == VK.I32 && n.Op == Opc.Call && IsAddressOf(n)
+        // (arithmetic on such an int: `Rt.AddressOf(o) + offset` is still an address into o, and the object lives to the last use of what is read through it;
+        // FindBases gives such a node bases only when an operand has some. IL2WASM_NO_ADDRESS_ARITHMETIC=1: not followed)
+        || !s_noAddressArithmetic && n.Kind == VK.I32 && n.Op is Opc.Bin or Opc.Conv;
+
+    static readonly bool s_noAddressArithmetic = System.Environment.GetEnvironmentVariable("IL2WASM_NO_ADDRESS_ARITHMETIC") == "1";
 
     /// <summary>A value of a byref-like struct (a Span: it holds an address into an object, so it keeps it as one).</summary>
     internal static bool ByRefLike(Node n) => n.Kind == VK.Struct && n.Type is Internal.TypeSystem.DefType { IsByRefLike: true };

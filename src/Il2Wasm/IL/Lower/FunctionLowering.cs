@@ -187,7 +187,7 @@ sealed partial class FunctionLowering
     /// none of them when Ir/BoundsFacts.cs has proven the index in range of an array that is not null.</summary>
     void ElemAddress(Node n, TypeDesc et)
     {
-        Get(n.A[0]); Get(n.A[1]);
+        Get(n.A[0]); if (C.CheckLiveOn) E.Call(C.CheckLive); Get(n.A[1]);
         if (!_inBounds.Contains(n)) { E.Call(C.Rt.ElemAddr(Kinds.SizeOf(et))); return; }
         int size = Kinds.SizeOf(et);
         if (size != 1) { E.I32(size); E.Op(WOp.I32Mul); }
@@ -864,6 +864,7 @@ sealed partial class FunctionLowering
                 var f = (FieldDesc)n.X!;
                 Get(n.A[0]);
                 if (n.A[0].Kind == VK.Ref && !NonNullAccess(n)) E.Call(C.Rt.NonNull);
+                if (n.A[0].Kind == VK.Ref && C.CheckLiveOn) E.Call(C.CheckLive);
                 // (the owner of a part list, kept for the wrapper of the call that uses the list: its variable may be let go by then)
                 if (C.Parts && n.Kind == VK.Ref && C.Groups.PartListOfSlot(f) != null) { int ot = E.AddLocal(ValType.I32); E.Tee(ot); _partOwner[n] = ot; }
                 if (n.Kind == VK.Struct) { E.I32(IlContext.FieldOffset(f)); E.Op(WOp.I32Add); LoadStruct(n); return; }

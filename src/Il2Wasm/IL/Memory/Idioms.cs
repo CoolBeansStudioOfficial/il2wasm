@@ -36,6 +36,7 @@ public static class Idioms
     public static void Apply(Body body)
     {
         if (!s_noBulkIdiom) BulkCopies(body);
+        if (!s_noSpanKeepers) SpanKeepers(body);
         if (s_off) return;
         List<(Block b, int at, Node fresh)>? sites = null;
         foreach (var b in body.Blocks)
@@ -72,6 +73,45 @@ public static class Idioms
             // (several insertions at one position keep the order they were made in)
             foreach (var (at, nodes) in list.Select((x, i) => (x, i)).OrderByDescending(p => p.x.at).ThenByDescending(p => p.i).Select(p => p.x))
                 b.Code.InsertRange(at, nodes);
+        }
+    }
+
+    // ------------------------------------------------------------------ spans over arrays made in a loop
+
+    /// <summary>IL2WASM_NO_SPAN_KEEPERS=1: the rule off.</summary>
+    static readonly bool s_noSpanKeepers = Environment.GetEnvironmentVariable("IL2WASM_NO_SPAN_KEEPERS") == "1";
+
+    /// <summary><b>A span variable over an array made in a loop.</b> `span = new int[n]` in a loop body (Number.NumberToStringFormat grows its group
+    /// buffer so: `Span&lt;int&gt; d = stackalloc int[4]; ... if (full) { var bigger = new int[2 * d.Length]; d.CopyTo(bigger); d = bigger; }`). The span
+    /// variable holds no count, its array's count is the node's: and in a loop the node is one value for every iteration's array, so the array of
+    /// the iteration before is let go where the node is made (it is dead there, as the node), before the copy that still reads it through the
+    /// variable. The rule keeps each such array in a variable of its own (a counted store releases the one it held), so the old array lives until the
+    /// variable names the new one.</summary>
+    static void SpanKeepers(Body body)
+    {
+        List<Loop>? loops = null;
+        Dictionary<int, int>? keeperOf = null;
+        foreach (var b in body.Blocks)
+        {
+            for (int i = 0; i < b.Code.Count; i++)
+            {
+                var n = b.Code[i];
+                if (n.Op != Opc.VarSt || n.A.Length == 0 || !Ownership.ByRefLike(n.A[0])) continue;
+                if (Ownership.RootOf(n.A[0]) is not { Kind: VK.Ref } root || root.Op is not (Opc.NewArr or Opc.NewObj or Opc.Call)) continue;
+                loops ??= Loops(body);
+                if (!loops.Any(l => l.Body.Contains(b) && l.Body.Contains(root.Block))) continue;
+                keeperOf ??= [];
+                int slot = (int)n.I;
+                if (!keeperOf.TryGetValue(slot, out int keeper))
+                {
+                    keeper = body.Vars.Count;
+                    body.Vars.Add(new Var { Kind = VK.Ref, Type = root.Type ?? body.Method.Context.GetWellKnownType(WellKnownType.Object) });
+                    keeperOf[slot] = keeper;
+                }
+                var st = Store(body, b, n, keeper, root);
+                b.Code.InsertRange(i + 1, st);
+                i += st.Length;
+            }
         }
     }
 

@@ -24,6 +24,29 @@ public sealed partial class IlCompiler
 
     const int PoisonedCount = 0x0EAD0000;
 
+    /// <summary>IL2WASM_CHECK_LIVE=1 (with the checked build): a field or element read through an object whose memory was freed traps (rt.check_live: the
+    /// object's count word is the poison), as a retain or release of it would. Without it such a read sees the poison bytes, or in the shipped build the
+    /// old contents, silently.</summary>
+    internal static readonly bool s_checkLive = System.Environment.GetEnvironmentVariable("IL2WASM_CHECK_LIVE") == "1";
+    WasmFunction? _checkLive;
+    internal bool CheckLiveOn => _checked && s_checkLive;
+    internal WasmFunction CheckLive
+    {
+        get
+        {
+            if (_checkLive != null) return _checkLive;
+            var f = Module.AddFunction("rt.check_live", new FuncType([ValType.I32], [ValType.I32]));
+            var e = new Emitter(f);
+            e.Get(0);
+            e.If();
+            e.Get(0); e.Load(WOp.I32Load); e.I32(PoisonedCount); e.Op(WOp.I32Eq);
+            e.If(); e.Op(WOp.Unreachable); e.End();
+            e.End();
+            e.Get(0);
+            return _checkLive = f;
+        }
+    }
+
     /// <summary>At the start of rt.retain (release false) or rt.release: the checked build's trap.</summary>
     internal void CheckedCount(Emitter e, bool release)
     {
