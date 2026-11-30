@@ -1486,6 +1486,7 @@ public sealed partial class IlCompiler
         }
         // the destroy function's callee
         Rt.Free = FunctionFor(CoreMethod("Il2Wasm.Runtime", "Rt", "FreeObject"));
+        RequestFreeClasses();
         // (the part protocol's calls the generated destroys make, asked for before the last compile: a call asked for later has no body)
         if (Parts)
         {
@@ -1508,6 +1509,7 @@ public sealed partial class IlCompiler
         // Rt.AllocObject's start, which count it as any)
         if (_groups is { Any: true }) PrefixAlloc();
         AllocClasses();
+        FreeClasses();
         RcStats?.EmitLate();
         // type ids: 1 is string's (CoreLib's contract); the others in a preorder of the class hierarchy from 2
         CloseTypeIds();

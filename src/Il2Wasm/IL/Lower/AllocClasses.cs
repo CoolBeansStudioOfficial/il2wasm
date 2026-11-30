@@ -26,10 +26,91 @@ public sealed partial class IlCompiler
     /// <summary>The Rt.AllocObject copy that the calls with a type that has no arena prefix go to (PrefixAlloc), if any.</summary>
     WasmFunction? _plainAlloc;
 
+    /// <summary>The build that the size classes (allocation and free) are written for: one thread, no counters, not the checked build.</summary>
+    bool ClassesAllowed => !(Ir.Constants.Threads || CountObjects || RcStats != null || Ir.Constants.CheckedBuild
+            || Ir.Constants.Generations || Ir.Constants.ObjectsCounted || Ir.Constants.Switch("GcStress") == 1);
+
+    static readonly bool s_noFreeClasses = Environment.GetEnvironmentVariable("IL2WASM_NO_FREE_CLASSES") == "1";
+    /// <summary>The largest size (bytes) that gets a free function of its class.</summary>
+    const int FreeClassMax = 256;
+    readonly Dictionary<int, WasmFunction> _freeClass = new();
+    /// <summary>Rt.FreeSmallOld, asked for with the other runtime calls of the destroy functions (a call asked for after the last compile has no body).</summary>
+    WasmFunction? _freeSmallOld;
+
+    void RequestFreeClasses()
+    {
+        if (s_noFreeClasses || !ClassesAllowed) return;
+        _freeSmallOld = FunctionFor(CoreMethod("Il2Wasm.Runtime", "Rt", "FreeSmallOld"));
+    }
+
+    /// <summary>A call of Rt.FreeObject with a size known at the call (a destroy function's) goes to rt.free<size>: FreeObject's
+    /// usual case (the block kept aside for the next allocation of its size, the one that was there back on its page) with the
+    /// size's arithmetic worked out and the page's list push written in it, and Rt.FreeSmallOld for the rest. The same reason as
+    /// the allocation classes: an engine inlines a small function and, where its budget for a function is spent, calls the
+    /// large one, and the free of a tree's nodes was then three calls (FreeObject, FreeSmallOld, the map lookup). IL2WASM_NO_FREE_CLASSES=1: off.</summary>
+    void FreeClasses()
+    {
+        if (s_noFreeClasses || _freeSmallOld == null) return;
+        var free = Rt.Free;
+        var rt = (MetadataType)CoreMethod("Il2Wasm.Runtime", "Rt", "FreeObject").OwningType;
+        FieldDesc? Field(string n) => rt.GetFields().FirstOrDefault(f => f.IsStatic && f.GetName() == n);
+        if (Field("s_hot") is not { } hotField || Field("s_mapTop") is not { } mapField) return;
+        var hotAt = StaticAddress(hotField);
+        var mapAt = StaticAddress(mapField);
+        foreach (var f in Module.Functions.ToList())
+        {
+            if (f.IsImport || f == free || _freeClass.ContainsValue(f)) continue;
+            var body = f.Body;
+            for (int i = 1; i < body.Count; i++)
+            {
+                if (body[i].Op != Op.Call || !ReferenceEquals(body[i].Ref, free)) continue;
+                if (body[i - 1].Op != Op.I32Const || body[i - 1].Ref != null) continue;
+                int size = (int)body[i - 1].Imm;
+                if (size <= 0 || ((size + 3) & ~3) > FreeClassMax) continue;
+                if (!_freeClass.TryGetValue(size, out var fn)) fn = _freeClass[size] = FreeClassFunction(size, free, hotAt, mapAt);
+                body[i] = body[i] with { Ref = fn };
+            }
+        }
+    }
+
+    /// <summary>The free function of `size`: the same parameters as Rt.FreeObject (the size is not read).</summary>
+    WasmFunction FreeClassFunction(int size, WasmFunction free, IAddress hotAt, IAddress mapAt)
+    {
+        const int PageSize = 16384;
+        int s = (size + 3) & ~3;
+        var fn = Module.AddFunction("rt.free" + size, free.Type);
+        var e = new Emitter(fn);
+        int slot = e.AddLocal(ValType.I32), old = e.AddLocal(ValType.I32), leaf = e.AddLocal(ValType.I32), ent = e.AddLocal(ValType.I32), pg = e.AddLocal(ValType.I32), used = e.AddLocal(ValType.I32);
+        // (the block kept aside for the size, and the one that was there)
+        e.I32Addr(hotAt); e.Load(Op.I32Load); e.I32((s >> 2) * 4); e.Op(Op.I32Add); e.Set(slot);
+        e.Get(slot); e.Load(Op.I32Load); e.Set(old);
+        e.Get(slot); e.Get(0); e.Store(Op.I32Store);
+        e.Get(0); e.I32(0); e.Store(Op.I32Store);
+        e.Get(old);
+        e.If();
+        var slow = e.Block();
+        // (the old block's page, by the map of granules: leaf of 4 MB, entry of 1 KB; a page's entry is 1 in its low bits)
+        e.I32Addr(mapAt); e.Load(Op.I32Load); e.Get(old); e.I32(22); e.Op(Op.I32ShrU); e.I32(2); e.Op(Op.I32Shl); e.Op(Op.I32Add); e.Load(Op.I32Load); e.Tee(leaf);
+        e.Op(Op.I32Eqz); e.BrIf(slow);
+        e.Get(leaf); e.Get(old); e.I32(10); e.Op(Op.I32ShrU); e.I32(4095); e.Op(Op.I32And); e.I32(2); e.Op(Op.I32Shl); e.Op(Op.I32Add); e.Load(Op.I32Load);
+        e.I32(7); e.Op(Op.I32And); e.I32(1); e.Op(Op.I32Ne); e.BrIf(slow);
+        e.Get(old); e.I32(~(PageSize - 1)); e.Op(Op.I32And); e.Tee(pg);
+        e.Load(Op.I32Load, 16); e.I32(1); e.Op(Op.I32Sub); e.Tee(used); e.Op(Op.I32Eqz); e.BrIf(slow);
+        e.Get(pg); e.Load(Op.I32Load, 20); e.I32(1); e.Op(Op.I32And); e.Op(Op.I32Eqz); e.BrIf(slow);
+        e.Get(old); e.Get(pg); e.Load(Op.I32Load); e.Store(Op.I32Store, 4);
+        e.Get(pg); e.Get(old); e.Store(Op.I32Store);
+        e.Get(pg); e.Get(used); e.Store(Op.I32Store, 16);
+        e.Op(Op.Return);
+        e.End();
+        // (not the usual case: FreeSmallOld does it all, as FreeObject calls it)
+        e.Get(old); e.I32(s); e.Call(_freeSmallOld!);
+        e.End();
+        return fn;
+    }
+
     void AllocClasses()
     {
-        if (s_noAllocClasses || Ir.Constants.Threads || CountObjects || RcStats != null || Ir.Constants.CheckedBuild
-            || Ir.Constants.Generations || Ir.Constants.ObjectsCounted || Ir.Constants.Switch("GcStress") == 1) return;
+        if (s_noAllocClasses || !ClassesAllowed) return;
         var m = CoreMethod("Il2Wasm.Runtime", "Rt", "AllocObject");
         var alloc = FunctionFor(m);
         var target = _plainAlloc ?? alloc;
