@@ -44,6 +44,9 @@ static class Frames
             "churn-new" => ChurnNew,
             "churn-add" => ChurnAdd,
             "churn-upd" => ChurnUpd,
+            "churn-ro" => ChurnRo,
+            "churn-nostore" => ChurnNoStore,
+            "churn-tag" => ChurnTag,
             _ => throw new ArgumentException("no scene " + scene),
         };
         const int warm = 1000, frames = 6000;
@@ -131,6 +134,52 @@ static class Frames
         }
         s_phase.RemoveRange(w, s_phase.Count - w);
         return sum + s_phase.Count;
+    }
+
+    // ro: the loop with nothing stored back and no field written: the list read and the three fields read
+    static long ChurnRo(int f)
+    {
+        FillPhase();
+        long sum = 0;
+        for (int i = 0; i < s_phase.Count; i++)
+        {
+            var p = s_phase[i];
+            sum += (long)(p.X + p.Y + p.Vy) + p.Life;
+        }
+        return sum;
+    }
+
+    // nostore: churn-upd without the element stored back: the three fields written, the life decremented
+    static long ChurnNoStore(int f)
+    {
+        FillPhase();
+        long sum = 0;
+        for (int i = 0; i < s_phase.Count; i++)
+        {
+            var p = s_phase[i];
+            p.X += p.Vx; p.Y += p.Vy; p.Vy += 0.1f;
+            if (--p.Life > 0) sum += p.Tag.Length;
+        }
+        return sum;
+    }
+
+    // tag: the update loop with the element stored back to its own slot and no field written
+    static long ChurnTag(int f)
+    {
+        FillPhase();
+        long sum = 0;
+        for (int i = 0; i < s_phase.Count; i++)
+        {
+            var p = s_phase[i];
+            s_phase[i] = p; sum += p.Tag.Length;
+        }
+        return sum;
+    }
+
+    static void FillPhase()
+    {
+        if (s_phase.Count == 0)
+            for (int i = 0; i < 20000; i++) s_phase.Add(new Particle { X = Next() % 640, Y = Next() % 480, Vx = (int)(Next() % 7) - 3, Vy = (int)(Next() % 7) - 3, Life = int.MaxValue, Tag = s_words[Next() & 15] });
     }
 
     // collections
