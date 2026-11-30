@@ -1118,6 +1118,8 @@ sealed partial class FunctionLowering
         }
     }
 
+    /// <summary>IL2WASM_NO_SAME_STORE=1: an element store of the object already in the slot takes up and lets go its count as before.</summary>
+    static readonly bool s_noSameStore = Environment.GetEnvironmentVariable("IL2WASM_NO_SAME_STORE") == "1";
     /// <summary>A store at addr+offset; a reference's old value is released after the new one is in place.</summary>
     void StoreAt(int addr, int offset, Node v, TypeDesc t, bool moved, Node site)
     {
@@ -1141,8 +1143,12 @@ sealed partial class FunctionLowering
             if (oldGoes && StoreRefLocked(addr, offset, v, moved, site)) return;
             int old = oldGoes ? E.AddLocal(ValType.I32) : -1;
             if (oldGoes) { E.Get(addr); E.Load(WOp.I32Load, offset); E.Set(old); }
+            // (an element stored over itself, the object that is there: its count would be taken up and let go again, and the slot is the same: nothing to do)
+            bool same = oldGoes && !moved && site.Op == Opc.StElem && !s_noSameStore;
+            if (same) { E.Get(old); Get(v); E.Op(WOp.I32Ne); E.If(); }
             E.Get(addr); Get(v); if (!moved) { Rc(site, RcCategory.StoreRetain); E.Call(RetainFn(v)); } E.Store(WOp.I32Store, offset);
             if (oldGoes) { Rc(site, RcCategory.StoreOld); E.Get(old); E.Call(ReleaseOldFn(site, t)); }
+            if (same) E.End();
         }
         else { E.Get(addr); Get(v); if (!VolatileStore(site, t, offset)) Store(t, offset); } // (volatile.: FunctionLowering.Threads.cs)
     }
