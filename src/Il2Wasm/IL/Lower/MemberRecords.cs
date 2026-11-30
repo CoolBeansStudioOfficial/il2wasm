@@ -201,6 +201,12 @@ public sealed partial class IlCompiler
         TokenQueries(queries);
         // (the project's setting: all the members of the types it keeps, which can then be found by name, made by Activator, ...)
         foreach (var kt in KeptTypes()) { Reflectable(kt); NoteTypeOf(kt); queries.Add(new MemberQuery(kt, QKind.Member, null, QInstance | QStatic | QPublic | QNonPublic)); }
+        // (the data of the attributes the program reads (Lower/AttributeData.cs): the attribute types' constructors and named members, which
+        // CustomAttributeData.Constructor and NamedArguments find by name)
+        if (_attributeData != null)
+            foreach (var (af, (actor, _)) in _attributeValues)
+                if (_attributeDataIds.Contains(af) && actor.OwningType is MetadataType amt && !amt.ContainsSignatureVariables(treatGenericParameterLikeSignatureVariable: true))
+                { Reflectable(amt); NoteTypeOf(amt); queries.Add(new MemberQuery(amt, QKind.Member, null, QInstance | QPublic | QNonPublic)); }
         if (queries.Count == 0) return made;
         _ = 0;
         if (s_traceMembers && (_memberQueries == null || _memberQueries.Count != queries.Count))

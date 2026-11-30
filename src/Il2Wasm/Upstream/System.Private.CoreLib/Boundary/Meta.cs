@@ -144,6 +144,14 @@ namespace Il2Wasm.Runtime
         }
 
         public static int I(int addr, int index) => Mem.LoadI32(addr + 4 * index);
+
+        /// <summary>The data record of the attribute whose factory is the table slot + 1 (Lower/AttributeData.cs), 0 when it has none.</summary>
+        public static int AttributeRecord(int slot)
+        {
+            int t = TypeInfo.AttributeData(), n = I(t, 0);
+            for (int i = 0; i < n; i++) if (I(t, 1 + 2 * i) == slot) return I(t, 2 + 2 * i);
+            return 0;
+        }
         public static string S(int addr) => addr == 0 ? "" : Rt.Borrow<string>(addr);
         public static RuntimeType TypeAt(int id) => id == -1 ? (RuntimeType)typeof(void) : TypeInfo.Type(id);
 

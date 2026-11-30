@@ -302,6 +302,7 @@ public sealed partial class IlCompiler
             return null;
         }
         e.Get(o);
+        _attributeValues[f] = (ctor, v);
         return f;
     }
 

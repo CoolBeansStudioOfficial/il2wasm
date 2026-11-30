@@ -77,6 +77,8 @@ namespace Il2Wasm.Runtime
         [Intrinsic] public static extern int Nested(int id);
         /// <summary>[count, (definition id, instance id, n, argument ids...)...]: the generic instances the program makes.</summary>
         [Intrinsic] public static extern int Instances();
+        /// <summary>[count, (factory table slot + 1, record address)...]: the data of each kept attribute (Compiler: Lower/AttributeData.cs).</summary>
+        [Intrinsic] public static extern int AttributeData();
 
         public static bool IsGenericTypeDefinition(int id) => (Flags2(id) & 64) != 0;
 

@@ -354,7 +354,19 @@ namespace System.Reflection
                 [DynamicDependency("#ctor(System.Reflection.ConstructorInfo,System.Reflection.Assembly,System.IntPtr,System.UInt32)", typeof(RuntimeCustomAttributeData))]
         [DynamicDependency("#ctor(System.Reflection.MemberInfo,System.Object)", typeof(CustomAttributeNamedArgument))]
         [DynamicDependency("#ctor(System.Type,System.Object)", typeof(CustomAttributeTypedArgument))]
-        private static CustomAttributeData[] GetCustomAttributesDataInternal(ICustomAttributeProvider obj) => throw Il2Wasm.Runtime.TypeInfo.NotYet("reflection (Mono's GetCustomAttributesDataInternal): il2wasm's reflection reads the compiler's metadata");
+        private static CustomAttributeData[] GetCustomAttributesDataInternal(ICustomAttributeProvider obj)
+        {
+            // il2wasm: the data of the attributes the program keeps (Lower/AttributeData.cs)
+            var (n, a) = AttributeList(obj);
+            var list = new CustomAttributeData[n];
+            for (int i = 0; i < n; i++)
+            {
+                int rec = Il2Wasm.Runtime.Meta.AttributeRecord(Il2Wasm.Runtime.Meta.I(a, 2 * i + 1));
+                if (rec == 0) throw Il2Wasm.Runtime.TypeInfo.NotYet("the data of an attribute with no record");
+                list[i] = new Il2WasmCustomAttributeData(rec);
+            }
+            return list;
+        }
 
         internal static IList<CustomAttributeData> GetCustomAttributesData(ICustomAttributeProvider obj, bool inherit = false)
         {

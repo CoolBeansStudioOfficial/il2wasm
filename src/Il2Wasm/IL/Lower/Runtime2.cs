@@ -659,6 +659,7 @@ public sealed partial class IlCompiler
             }
             _instances.Bytes = [.. BitConverter.GetBytes(made), .. ib];
         }
+        FillAttributeData(final);
         foreach (var (kind, fn) in _typeTables)
         {
             // (no type has a record: the table is not made, and Meta reads 0)
