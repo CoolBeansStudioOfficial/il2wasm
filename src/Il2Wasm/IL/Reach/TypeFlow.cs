@@ -562,6 +562,12 @@ public sealed class FlowSolver
     /// definitions and the arguments can be followed.</summary>
     public readonly List<TypeDesc> MadeTypes = [];
     public readonly List<MethodDesc> MadeMethods = [];
+    /// <summary>The generic type definitions a MakeGenericType call can be made on whose arguments cannot be followed (a dependency-injection container
+    /// makes `Repo<T>` of the service type's argument): the compiler instantiates each over the reference types the program names as arguments of the
+    /// instances of the interfaces and bases of the definition (Lower/OpenGenerics.cs).</summary>
+    public readonly HashSet<TypeDesc> OpenDefs = [];
+    /// <summary>A MakeGenericType call whose definition cannot be followed either (a Type read from a collection): any generic definition the code names with typeof.</summary>
+    public bool OpenUnknownDef;
     /// <summary>The type system's: a generic definition over arguments (null when it is not valid); the generic method definitions a
     /// type has (by name and scope); a generic method definition over arguments.</summary>
     public Func<TypeDesc, TypeDesc[], TypeDesc?> MakeType = (_, _) => null;
@@ -754,7 +760,7 @@ public sealed class FlowSolver
 
     void ResolveMakes(Func<FlowLoc, Value> of, Func<TypeDesc, IEnumerable<TypeDesc>> derived, Action<string> warn)
     {
-        MadeTypes.Clear(); MadeMethods.Clear();
+        MadeTypes.Clear(); MadeMethods.Clear(); OpenDefs.Clear(); OpenUnknownDef = false;
         var seenT = new HashSet<TypeDesc>(); var seenM = new HashSet<MethodDesc>();
         foreach (var mk in _makes)
         {
@@ -765,6 +771,13 @@ public sealed class FlowSolver
                 var one = new FlowExpr(); one.Makes.Add(mk);
                 Merge(tmp, one, of, derived);
                 foreach (var t in tmp.Types) if (seenT.Add(t)) MadeTypes.Add(t);
+                if (tmp.Unknown && mk.Def != null)
+                {
+                    var dv = new Value();
+                    Merge(dv, mk.Def, of, derived);
+                    foreach (var dt in dv.Types) if (dt.IsGenericDefinition && !dt.IsInterface) OpenDefs.Add(dt);
+                    if (dv.Unknown) OpenUnknownDef = true;
+                }
                 if (tmp.Unknown && !mk.Lib) warn(mk.Site + ": the generic type or its arguments cannot be followed; only the instances the program makes exist");
                 continue;
             }
