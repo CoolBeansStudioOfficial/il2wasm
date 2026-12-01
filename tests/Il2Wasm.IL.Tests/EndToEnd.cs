@@ -128,6 +128,7 @@ static class EndToEnd
         finally { if (stress) Environment.SetEnvironmentVariable("IL2WASM_GC_STRESS", oldStress); IlCompiler.NoThreads = oldNoThreads; }
         if (Environment.GetEnvironmentVariable("IL2WASM_TEST_WARNINGS") == "1") foreach (var w in comp.Warnings.Distinct()) Console.WriteLine("   W: " + w);
         info = (comp.FinalTypes, module, comp.FinalEscape);
+        comp.CopyNativeLibraries(Build.Dir); // (a framework library's native side module, beside the module the host runs: libSystem.IO.Compression.Native's Brotli)
         return bytes;
     }
 

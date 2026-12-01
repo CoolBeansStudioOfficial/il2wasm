@@ -89,6 +89,8 @@ public sealed partial class IlCompiler
     public void LoadNatives(string path)
     {
         _nativePaths.Add(path);
+        // (the native libraries beside the framework's table: the browser pack's libraries' own, as WebAssembly side modules)
+        FindNativeLibraries([System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path))!]);
         foreach (var raw in File.ReadAllLines(path))
         {
             var line = raw.Trim('\r');
@@ -145,6 +147,8 @@ public sealed partial class IlCompiler
             var lib = Strip(md.Module);
             var entry = string.IsNullOrEmpty(md.Name) ? em.GetName() : md.Name;
             if (_pinvokes.TryGetValue((lib, entry), out var target)) return FunctionFor(CoreByMetadataName(target.type, target.method));
+            // (a runtime-provided library may have more entry points in a WASM build beside the framework: libSystem.IO.Compression.Native's Brotli)
+            if (_libraries.Contains(lib) && LinkedNativeFunction(m, em, md, entry) is { } beside) return beside;
             if (_libraries.Contains(lib)) return Thrower(m, "System", "EntryPointNotFoundException", $"Unable to find an entry point named '{entry}' in shared library '{md.Module}'.");
             if (LinkedNativeFunction(m, em, md, entry) is { } linked) return linked; // (a library shipped as WASM: NativeLibraries.cs)
             Warnings.Add($"P/Invoke into '{md.Module}' ({entry}, {m}): the library has no WASM build; the call throws DllNotFoundException");

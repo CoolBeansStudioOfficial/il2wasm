@@ -14,7 +14,7 @@ using Microsoft.CodeAnalysis.Text;
 static class ExtraLibs
 {
     /// <summary>Libraries built from source. Each needs Upstream/&lt;Library&gt;/manifest.txt (CoreLibManifest lists them in Libraries.All).</summary>
-    public static readonly string[] Libraries = ["System.IO.IsolatedStorage", "System.Net.Requests", "System.Net.WebClient", "System.Net.NetworkInformation", "System.Net.Mail"];
+    public static readonly string[] Libraries = ["System.IO.IsolatedStorage", "System.Net.Requests", "System.Net.WebClient", "System.Net.NetworkInformation", "System.Net.Mail", "System.IO.Compression.Brotli"];
 
     public static void Run(string outDir)
     {

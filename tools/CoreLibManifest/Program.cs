@@ -55,7 +55,7 @@ static class Libraries
     /// il2wasm's file system, host and sandbox, as the NetWasm suite's library cases expect (IsolatedStorage over the file system).</summary>
     public static readonly Dictionary<string, string> UnixBuilds = new()
     {
-        ["System.IO.IsolatedStorage"] = "unix", ["System.Net.Requests"] = "unix", ["System.Net.WebClient"] = "unix", ["System.Net.Mail"] = "unix",
+        ["System.IO.IsolatedStorage"] = "unix", ["System.Net.Requests"] = "unix", ["System.Net.WebClient"] = "unix", ["System.Net.Mail"] = "unix", ["System.IO.Compression.Brotli"] = "unix",
         // (the platform the host follows: its files read /proc where there is one, and ask the runtime's natives for the host name and the like)
         ["System.Net.NetworkInformation"] = "linux",
     };
