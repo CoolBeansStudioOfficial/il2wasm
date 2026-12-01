@@ -500,6 +500,7 @@ public sealed partial class IlCompiler
     {
         _lateClosed = true;
         GenerateLate();
+        FreeClasses(); // (after the destroy functions GenerateLate writes)
         AddPluginSections();
         ReportPreinit();
         PhaseLog.Mark($"r{_round} generate late");
@@ -1509,7 +1510,6 @@ public sealed partial class IlCompiler
         // Rt.AllocObject's start, which count it as any)
         if (_groups is { Any: true }) PrefixAlloc();
         AllocClasses();
-        FreeClasses();
         RcStats?.EmitLate();
         // type ids: 1 is string's (CoreLib's contract); the others in a preorder of the class hierarchy from 2
         CloseTypeIds();
