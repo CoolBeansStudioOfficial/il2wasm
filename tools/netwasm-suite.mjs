@@ -312,7 +312,9 @@ ${todo.map((c) => `    <CaseProject Include="cases/${c.dir}/case.csproj" />`).jo
 
 // ---- oracle ----
 
-const observed = (r) => r.timedOut ? `${r.stdout}timeout\n` : `${r.stdout}exit ${r.code}\n`;
+// (IL2WASM_MEMSTATS=1 at the compile: the module prints its heap report at exit, "memstats " lines, which are no part of what it prints)
+const noHeapLines = (t) => process.env.IL2WASM_MEMSTATS === '1' ? t.split('\n').filter((l) => !l.startsWith('memstats ')).join('\n') : t;
+const observed = (r) => r.timedOut ? `${noHeapLines(r.stdout)}timeout\n` : `${noHeapLines(r.stdout)}exit ${r.code}\n`;
 
 async function oracle(cases) {
   const built = readJson(join(work, 'build.json'), {});
@@ -387,7 +389,7 @@ async function runIl2wasm(cases) {
     else rs = await Promise.all(Array.from({ length: repeat }, runOnce));
     const outs = rs.map(observed);
     // (IL2WASM_MEMSTATS=1 at the compile: the module's heap report at exit, kept: the objects still live and their types, a leak audit)
-    const heap = process.env.IL2WASM_MEMSTATS === '1' ? memstatsOf(rs[0].stderr) : null;
+    const heap = process.env.IL2WASM_MEMSTATS === '1' ? memstatsOf(rs[0].stdout + '\n' + rs[0].stderr) : null;
     const bad = outs.findIndex((x) => x !== o.expected);
     const status = bad < 0 ? 'pass' : rs[bad].timedOut ? 'timeout' : 'fail';
     results[key] = { status, compiler: compileCmd, hash: o.hash, compileMs: compile.ms, ms: rs.map((r) => r.ms), oracleStable: o.stable, ...(heap ? { heap } : {}), ...(bad >= 0 ? { diff: diff(o.expected, outs[bad]), stderr: rs[bad].stderr.slice(-2000) } : {}) };
