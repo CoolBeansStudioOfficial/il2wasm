@@ -93,7 +93,7 @@ public static class IntrinsicSignatures
         // compile-time switches and whole-program flags (constants, or generated functions returning one)
         (Pure, "Rt.ArrayMoveMode Rt.WideSizes Rt.RipePages Rt.HoldPages Rt.ShareCheck Rt.Checked Rt.NoThreads Rt.NoDropCheck Rt.NoTakeIn "
             + "Rt.NoFreshJoin Rt.NoArrayReplace Rt.NoPinnedSkip Rt.NoStoreWaits Rt.NoEarlyGiveBack Rt.NoSlotWalk Rt.SlotWalkBreak "
-            + "Rt.DropStats Rt.StaleHolds Rt.ArenaReport Rt.SingleThreaded Rt.FirstChanceWanted Rt.FramesWanted Rt.ThreadMode "
+            + "Rt.DropStats Rt.StaleHolds Rt.ArenaReport Rt.FreshPages Rt.SingleThreaded Rt.FirstChanceWanted Rt.FramesWanted Rt.ThreadMode "
             + "Rt.DeadlockDump Rt.GcStress Rt.MemStatsOn Rt.NoWaitingTop Rt.NoMergeRepoint Rt.NoOwnedChain Rt.NoShedHolds Rt.NoFusedJoin "
             + "Rt.NoPlainParents Rt.NoPlainParts Rt.PlainPartsBreak Rt.NoNodePath Rt.NodePathBreak Rt.NoDyingUp Rt.NoDyingNote "
             + "Rt.NoFinRevive Rt.NoAdoptCheck Rt.NoFastDestroy Rt.NoDestroyByBits Rt.FusedDrop Rt.NoFreeList Rt.RuntimeLockHeld Rt.ChainWalk Rt.StateWanted"),

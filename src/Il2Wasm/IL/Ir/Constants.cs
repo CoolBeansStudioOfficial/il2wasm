@@ -102,7 +102,7 @@ public static class Constants
         if (name == "NoFreeList" && ObjectsCounted) return 1;
         if (name == "NoDropCheck") return Env("NO_DROP_CHECK") == "1" ? 1 : 0;
         if (name is "NodePathBreak" or "PlainPartsBreak") return int.TryParse(Env(Snake(name)), out var v) ? v : 0;
-        if (name.StartsWith("No") && name.Length > 2 && char.IsUpper(name[2]) || name is "SlotWalkBreak" or "DropStats" or "StaleHolds" or "ArenaReport" or "GcStress")
+        if (name.StartsWith("No") && name.Length > 2 && char.IsUpper(name[2]) || name is "SlotWalkBreak" or "DropStats" or "StaleHolds" or "ArenaReport" or "FreshPages" or "GcStress")
             return Env(Snake(name)) == "1" ? 1 : 0;
         return null;
     }

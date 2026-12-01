@@ -793,6 +793,21 @@ namespace Il2Wasm.Runtime
         /// members, and those of them referred to from outside (what keeps it).</summary>
         [Intrinsic] static extern bool ArenaReport();
         public static bool ArenaReportOn() => ArenaReport();
+        /// <summary>IL2WASM_FRESH_PAGES=1 (a diagnosis, at compile time): GC.Collect makes every small size start over on pages
+        /// that have never been used: the current page, the ring of pages with freed blocks and the block kept aside of each
+        /// size are let go (their blocks are lost, a measurement only), so what was freed before no longer shapes where objects go.</summary>
+        [Intrinsic] static extern bool FreshPages();
+        public static bool FreshPagesOn() => FreshPages();
+        public static void FreshPagesNow()
+        {
+            for (int c = 4; c < Classes; c++)
+            {
+                Mem.StoreI32(s_cur + c * 4, 0);
+                Mem.StoreI32(s_avail + c * 4, 0);
+                Mem.StoreI32(s_hot + c * 4, 0);
+            }
+            s_ringPages = 0;
+        }
         static int s_repEv, s_repEvN;
         static void RepEv(int kind, int a, int b, int c)
         {

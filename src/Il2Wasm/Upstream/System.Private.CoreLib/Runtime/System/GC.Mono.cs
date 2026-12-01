@@ -212,6 +212,7 @@ namespace System
         {
             // (IL2WASM_ARENA_REPORT=1: what arenas are left, a diagnosis)
             if (Il2Wasm.Runtime.Rt.ArenaReportOn()) Il2Wasm.Runtime.Rt.ArenaReportNow();
+            if (Il2Wasm.Runtime.Rt.FreshPagesOn()) Il2Wasm.Runtime.Rt.FreshPagesNow();
             InternalCollect(MaxGeneration);
         }
 
