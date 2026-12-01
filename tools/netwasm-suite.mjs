@@ -386,11 +386,22 @@ async function runIl2wasm(cases) {
     if (c.tags.includes('machine-state')) for (let k = 0; k < repeat; k++) rs.push(await runOnce());
     else rs = await Promise.all(Array.from({ length: repeat }, runOnce));
     const outs = rs.map(observed);
+    // (IL2WASM_MEMSTATS=1 at the compile: the module's heap report at exit, kept: the objects still live and their types, a leak audit)
+    const heap = process.env.IL2WASM_MEMSTATS === '1' ? memstatsOf(rs[0].stderr) : null;
     const bad = outs.findIndex((x) => x !== o.expected);
     const status = bad < 0 ? 'pass' : rs[bad].timedOut ? 'timeout' : 'fail';
-    results[key] = { status, compiler: compileCmd, hash: o.hash, compileMs: compile.ms, ms: rs.map((r) => r.ms), oracleStable: o.stable, ...(bad >= 0 ? { diff: diff(o.expected, outs[bad]), stderr: rs[bad].stderr.slice(-2000) } : {}) };
+    results[key] = { status, compiler: compileCmd, hash: o.hash, compileMs: compile.ms, ms: rs.map((r) => r.ms), oracleStable: o.stable, ...(heap ? { heap } : {}), ...(bad >= 0 ? { diff: diff(o.expected, outs[bad]), stderr: rs[bad].stderr.slice(-2000) } : {}) };
   });
   writeJson(join(work, 'results.json'), results);
+}
+
+/** The heap report a module built with IL2WASM_MEMSTATS=1 prints at exit: the objects live then, as a count and per type. */
+function memstatsOf(stderr) {
+  const lines = (stderr ?? '').split(/\r?\n/).filter((l) => l.startsWith('memstats now '));
+  const m = /objects (\d+)/.exec(lines.find((l) => /^memstats now objects /.test(l)) ?? '');
+  const small = /small-live (\d+) KB \(objects (\d+) KB\)/.exec(lines[0] ?? '');
+  const types = lines.filter((l) => l.startsWith('memstats now type ')).map((l) => l.slice('memstats now type '.length));
+  return { objects: m ? +m[1] : null, smallLiveKB: small ? +small[1] : null, types };
 }
 
 function diff(expected, actual) {
