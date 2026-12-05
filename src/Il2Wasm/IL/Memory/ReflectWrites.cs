@@ -23,4 +23,8 @@ public sealed partial class ProgramSolution
     /// <summary>The reached setter calls' value sets, for each settable field (the type sets write them into the field's
     /// keys). Stub: none (today's type sets do not model them; the closing of every hub is the defence).</summary>
     internal void ReflectionWrites(Action<FieldDesc, IdSet?> write) { }
+
+    /// <summary>The value a record's field-writing thunk stores: the method and parameter whose set its read of args[0]
+    /// takes (TypeSets.cs). Stub: null (the read stays the element key's, as today).</summary>
+    public (MethodDesc Method, int Param)? FieldThunkValue(MethodDesc thunk) => null;
 }
