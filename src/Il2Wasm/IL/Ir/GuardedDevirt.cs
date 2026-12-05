@@ -35,8 +35,52 @@ static class GuardedDevirt
     /// <summary>The classes tested before the call that is the last case (the node itself: a copy of it elsewhere has no entry, and is the stub's call).</summary>
     public static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Node, TypeDesc[]> Tested = new();
 
-    public static void Run(Body body, ProgramSolution? sol)
+    /// <summary>IL2WASM_NO_STATIC_DEVIRT=1: a call on a fixed static's object stays a dispatch (FixedStatics).</summary>
+    static readonly bool s_noStaticDevirt = Environment.GetEnvironmentVariable("IL2WASM_NO_STATIC_DEVIRT") == "1";
+    public static int StaticSites;
+
+    /// <summary>A virtual or interface call whose receiver is the load of a static readonly field that holds one object fixed at
+    /// compile time (its type's initializer ran at compile time, the object is the module's data, nothing writes the field:
+    /// <paramref name="fixedStatic"/>, the compiler's answer) is a direct call of that object's class's method, as NativeAOT's
+    /// devirtualization of a known receiver (EqualityComparer&lt;T&gt;.Default.Equals for a known T). The call keeps its null check
+    /// (Ovf), so a field that held null would throw where the dispatch would. Unlike the guarded form this needs no test: the
+    /// object is one object, whatever a late import constructs.</summary>
+    static void FixedStatics(Body body, ProgramSolution sol, Func<FieldDesc, TypeDesc?> fixedStatic)
     {
+        foreach (var b in body.Blocks)
+            foreach (var n in b.Code)
+            {
+                if (n.Op != Opc.Call || (CallKind)n.Sub == CallKind.Direct || n.X is not MethodDesc m || n.A.Length == 0 || n.I != 0) continue;
+                var recv = n.A[0];
+                while (recv.Op is Opc.CastClass && recv.A.Length > 0) recv = recv.A[0];
+                var f = recv.Op == Opc.LdSFld ? recv.X as FieldDesc
+                    : recv.Op == Opc.Call && (CallKind)recv.Sub == CallKind.Direct && recv.A.Length == 0 && recv.X is MethodDesc g ? StaticGetterField(g) : null;
+                if (f == null || fixedStatic(f) is not { } t) continue;
+                if (t.IsValueType || t.IsCanonicalSubtype(CanonicalFormKind.Any) || m.HasInstantiation) continue;
+                if (sol.GuardImpl(t, m) is not { } impl || impl.IsAbstract || impl.HasInstantiation || impl.OwningType.IsInterface) continue;
+                // (the receiver is that object, never null: no null check, and the inliner may take a callee that does not read this)
+                n.X = impl; n.Sub = (byte)CallKind.Direct; n.Ovf = false; n.NonNullThis = true;
+                StaticSites++;
+                if (s_trace) Console.Error.WriteLine($"static devirt: {body.Method}: {m} on {f} -> {impl}");
+            }
+    }
+
+    /// <summary>The static field a parameterless static method returns and does nothing else with (its IL is `ldsfld f; ret`, a
+    /// property getter such as EqualityComparer&lt;T&gt;.Default), or null.</summary>
+    static FieldDesc? StaticGetterField(MethodDesc g)
+    {
+        if (!g.Signature.IsStatic || g.Signature.Length != 0 || g.HasInstantiation || g.GetTypicalMethodDefinition() is not Internal.TypeSystem.Ecma.EcmaMethod em) return null;
+        if (Internal.IL.EcmaMethodIL.Create(em) is not { } il) return null;
+        var bytes = il.GetILBytes();
+        if (bytes.Length != 6 || bytes[0] != 0x7E || bytes[5] != 0x2A) return null;
+        int token = BitConverter.ToInt32(bytes, 1);
+        var mil = g != em ? new Internal.IL.InstantiatedMethodIL(g, il) : (Internal.IL.MethodIL)il;
+        return mil.GetObject(token) is FieldDesc { IsStatic: true } sf ? sf : null;
+    }
+
+    public static void Run(Body body, ProgramSolution? sol, Func<FieldDesc, TypeDesc?>? fixedStatic = null)
+    {
+        if (sol != null && fixedStatic != null && !s_noStaticDevirt) FixedStatics(body, sol, fixedStatic);
         if (s_off || sol == null || !sol.Covers(body.Method)) return;
         int done = 0;
         // (the blocks in a loop of this body: a site there is guarded; elsewhere only where a second call merges in, unless IL2WASM_GUARDED_DEVIRT_ALL=1)

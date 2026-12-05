@@ -8,21 +8,16 @@ namespace System.Collections.Generic
 {
     public partial class Comparer<T>
     {
-        private static volatile Comparer<T>? defaultComparer;
+        // il2wasm: a static readonly field set by the type's initializer, as NativeAOT's Default is: the initializer runs at
+        // compile time (preinit, which knows the Generics tests below), so Default is a constant of its exact class, and a
+        // call on it is a direct call the inliner can take, where the lazy Interlocked form kept a dispatch and an
+        // allocation path in every loop that compares.
+        private static readonly Comparer<T> s_default = CreateComparer();
 
         public static Comparer<T> Default
         {
-            get
-            {
-                Comparer<T>? comparer = defaultComparer;
-                if (comparer == null)
-                {
-                    // Do not use static constructor. Generic static constructors are problematic for Mono AOT.
-                    Interlocked.CompareExchange(ref defaultComparer, CreateComparer(), null);
-                    comparer = defaultComparer;
-                }
-                return comparer;
-            }
+            [MethodImplAttribute(MethodImplOptions.AggressiveInlining)]
+            get => s_default;
         }
 
         // il2wasm: the comparer type is chosen when T is known (each instantiation is compiled on its own)
