@@ -20,8 +20,6 @@ namespace Il2Wasm.IL.Lower;
 public sealed partial class IlCompiler
 {
     static readonly bool s_noAllocClasses = Environment.GetEnvironmentVariable("IL2WASM_NO_ALLOC_CLASSES") == "1";
-    static readonly bool s_noAllocClassSlow = Environment.GetEnvironmentVariable("IL2WASM_NO_ALLOC_CLASS_SLOW") == "1";
-    WasmFunction? _allocSlow;
     /// <summary>The largest size (bytes) that gets a class function: its clearing is unrolled (a store of 8 bytes each).</summary>
     const int AllocClassMax = 128;
     readonly Dictionary<int, WasmFunction> _allocClass = new();
@@ -35,7 +33,6 @@ public sealed partial class IlCompiler
         var m = CoreMethod("Il2Wasm.Runtime", "Rt", "AllocObject");
         var alloc = FunctionFor(m);
         var target = _plainAlloc ?? alloc;
-        _allocSlow = !s_noAllocClassSlow && TryCoreMethod("Il2Wasm.Runtime", "Rt", "AllocObjectSlow") is { } slow && _functions.TryGetValue(slow, out var sf) ? sf : null;
         var rt = (MetadataType)m.OwningType;
         FieldDesc? Field(string n) => rt.GetFields().FirstOrDefault(f => f.IsStatic && f.GetName() == n);
         if (Field("s_hot") is not { } hotField || Field("s_allocated") is not { } allocatedField) return;
@@ -94,11 +91,8 @@ public sealed partial class IlCompiler
         e.Get(run); e.Br(done);
         e.End();
         e.End();
-        // the rest: Rt.AllocObjectSlow, the part of Rt.AllocObject after the hot slot and the run this function has
-        // looked in (the block of a page, a new page, memory growth), with s_allocated added as AllocObject would;
-        // IL2WASM_NO_ALLOC_CLASS_SLOW=1 (or no AllocObjectSlow of its own): Rt.AllocObject, which looks again
-        if (_allocSlow != null) { Counted(); e.Get(0); e.Get(1); e.Call(_allocSlow); }
-        else { e.Get(0); e.Get(1); e.Call(target); }
+        // the rest: Rt.AllocObject (the block of a page, a new page, memory growth)
+        e.Get(0); e.Get(1); e.Call(target);
         e.End();
         return fn;
     }
