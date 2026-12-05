@@ -55,7 +55,7 @@ static class ShareConstants
         if (f.Exports.Count > 0) sb.Append("#export").Append(f.Order);
         // (an instantiation of a generic definition: one of its family may call another function of the same
         // signature at a place, through the table, the callee's index a hidden parameter)
-        bool fam = f.Family != null && s_indirect;
+        bool fam = Fam(f);
         if (fam) sb.Append("#fam").Append(f.Family);
         foreach (var ins in f.Body)
         {
@@ -140,6 +140,10 @@ static class ShareConstants
     /// <summary>A generic family's hidden parameters (its dictionary, as .NET's shared code has one): more than other groups may have.</summary>
     static readonly int MaxFamilySlots = int.TryParse(Environment.GetEnvironmentVariable("IL2WASM_SHARE_MAX_FAMILY"), out var smf) ? smf : 24;
     static int Max(Plan pl) => pl.Members[0].Family != null && s_indirect ? MaxFamilySlots : MaxSlots;
+    /// <summary>Members may call different functions (through the table) and load at different offsets: a generic
+    /// family's, and (IL2WASM_SHARE_CROSS=0: not) the functions of no family, as one more.</summary>
+    static bool Fam(WasmFunction f) => s_indirect && (f.Family != null || s_cross);
+    static readonly bool s_cross = Environment.GetEnvironmentVariable("IL2WASM_SHARE_CROSS") != "0";
 
     /// <summary>A group and its differing values: per slot, each member's constant (an i32.const instruction).</summary>
     sealed class Plan
@@ -342,7 +346,7 @@ static class ShareConstants
             else if (ri.Op is >= Op.I32Load and <= Op.I64Load32U)
             {
                 if (g.All(m => m.Body[i].Imm == ri.Imm)) continue;
-                if (r.Family == null || !s_indirect || g.Any(m => m.Body[i].Imm < 0)) return false;
+                if (!Fam(r) || g.Any(m => m.Body[i].Imm < 0)) return false;
                 offsetSlot[i] = SlotOf([.. g.Select(m => new Instr { Op = Op.I32Const, Imm = m.Body[i].Imm, Pos = ri.Pos })]);
             }
             else if (ri.Op == Op.Call && ri.Ref is WasmFunction)
@@ -356,7 +360,7 @@ static class ShareConstants
                 {
                     // (a family's members calling functions that are not one shared group, of one signature: through
                     // the table, each member's callee's index a slot)
-                    if (!s_indirect || r.Family == null || targets.Any(t => !t.Type.Equals(targets[0].Type)) || !s_indirectLoops && InLoop(r, i)) return false;
+                    if (!Fam(r) || targets.Any(t => !t.Type.Equals(targets[0].Type)) || !s_indirectLoops && InLoop(r, i)) return false;
                     if (r.Body.Count < s_indirectMin && g.Any(m => s_loopCalled.Contains(m)))
                     {
                         if (s_stats) Console.Error.WriteLine($"share: short, not through the table: {g.Count} of {r.Body.Count} instructions, {string.Join(" | ", g.Select(m => m.Name))} calling {targets[0].Name}");

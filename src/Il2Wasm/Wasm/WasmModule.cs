@@ -415,13 +415,17 @@ internal sealed class WasmModule
             // (a load repeated across stores to other bytes of the same object: after the NaN tests are in)
             EachFunction(f => SameBaseLoads.Run(f));
             if (Environment.GetEnvironmentVariable("IL2WASM_NO_NORETURN") != "1") NoReturn.Run(Functions);
+            // (conditions the passes since the last ConstBranches made constant: a bound checked against a length they
+            // read from data)
+            if (Environment.GetEnvironmentVariable("IL2WASM_NO_LATE_CONST") != "1")
+                EachFunction(f => { int n0 = f.Body.Count; ConstBranches.Run(f); if (f.Body.Count != n0) Peephole.Run(f); });
             // (the calls of a count's other path, outside the loop that counts: ColdExits.cs)
             EachFunction(f => ColdExits.Run(f));
             // (the branches and blocks the lowering's shapes leave, for size: Branches.cs)
             EachFunction(f => Branches.Run(f));
             // (releases of a local that holds zero there, and the zeros stored for them: Locals.Nulls.cs)
             Locals.MayThrow = ComputeMayThrow();
-            try { EachFunction(f => { if (Locals.NullReleases(f)) Locals.Run(f); }); }
+            try { EachFunction(f => { if (Locals.NullReleases(f)) Locals.Run(f); Locals.Sinking(f); }); }
             finally { Locals.MayThrow = null; }
             Step("float stores, no return");
             if (!s_noMerge) MergeIdenticalBodies();

@@ -132,6 +132,7 @@ static partial class Locals
     {
         if (s_noCopyCoalesce) return;
         var b = f.Body;
+        ParallelMoves(b);
         int wpos = 0;
         for (int i = 0; i < b.Count; i++)
         {
@@ -146,6 +147,48 @@ static partial class Locals
             b[wpos++] = ins;
         }
         b.RemoveRange(wpos, b.Count - wpos);
+    }
+
+    /// <summary>A parallel move, `local.get a1 … local.get an local.set bn … local.set b1` (the moves of a branch to a
+    /// block's start, after coalescing): every get reads before any set writes, so a pair whose ai is bi moves nothing and
+    /// goes, wherever it sits among the others.</summary>
+    static void ParallelMoves(List<Instr> b)
+    {
+        bool[]? drop = null;
+        for (int i = 0; i < b.Count;)
+        {
+            if (b[i].Op != Op.LocalGet) { i++; continue; }
+            int j = i;
+            while (j < b.Count && b[j].Op == Op.LocalGet) j++;
+            int k = j;
+            while (k < b.Count && b[k].Op == Op.LocalSet) k++;
+            for (int m = 0; m < Math.Min(j - i, k - j); m++)
+                if (b[j - 1 - m].Imm == b[j + m].Imm)
+                {
+                    drop ??= new bool[b.Count];
+                    drop[j - 1 - m] = drop[j + m] = true;
+                }
+            i = k;
+        }
+        if (drop == null) return;
+        int w = 0;
+        for (int i = 0; i < b.Count; i++) if (!drop[i]) b[w++] = b[i];
+        b.RemoveRange(w, b.Count - w);
+    }
+
+    /// <summary>Sink in Round: set by Sinking, for the last rounds (the passes before read a local's value where it was
+    /// stored).</summary>
+    [ThreadStatic] static bool s_sinking;
+    static readonly bool s_noSink = Environment.GetEnvironmentVariable("IL2WASM_NO_SINK") == "1";
+
+    /// <summary>Rounds with Sink on (WasmModule, after the passes that read locals' values as they were stored).</summary>
+    public static void Sinking(WasmFunction f)
+    {
+        if (s_noSink || f.IsImport || f.Body.Count == 0) return;
+        s_sinking = true;
+        try { for (int round = 0; round < 4; round++) if (!Round(f)) break; }
+        finally { s_sinking = false; }
+        Renumber(f);
     }
 
     static readonly bool s_noCopyCoalesce = Environment.GetEnvironmentVariable("IL2WASM_NO_COPY_COALESCE") == "1";
@@ -321,6 +364,8 @@ static partial class Locals
         var b = f.Body;
         int n = b.Count;
         bool any = false;
+        bool[]? dirty = null;
+        Dictionary<int, (int from, int to, bool tee)>? moves = null;
         var nop = new Instr { Op = Op.Nop, Pos = -1 };
         bool ExcReads(int k, int x)
         {
@@ -331,6 +376,8 @@ static partial class Locals
         {
             var ins = b[i];
             if (ins.Op is not (Op.LocalSet or Op.LocalTee)) continue;
+            // (not in or right after code a Sink of this round moves or rewrites: next round)
+            if (dirty != null && (dirty[i] || i > 0 && dirty[i - 1])) continue;
             int x = (int)ins.Imm;
             if (!Has(fl.LiveOut[i], x))
             {
@@ -343,6 +390,7 @@ static partial class Locals
             if (ins.Op != Op.LocalSet) continue;
             // the next access to x, within straight-line code that leaves the value where it is on the stack
             int h = 0;
+            bool stayed = false;
             for (int j = i + 1; j < n; j++)
             {
                 var y = b[j];
@@ -353,7 +401,7 @@ static partial class Locals
                         // value flows straight to its one use
                         b[i] = nop with { Pos = ins.Pos };
                         b[j] = nop with { Pos = y.Pos };
-                        any = true;
+                        any = stayed = true;
                     }
                     break;
                 }
@@ -362,6 +410,25 @@ static partial class Locals
                 if (IsThrowing(y) && ExcReads(j, x)) break;
                 h += e.push - e.pop;
             }
+            if (!stayed && s_sinking && Sink(b, fl, i, ref dirty, ref moves, ExcReads)) any = true;
+        }
+        if (moves != null)
+        {
+            // (each sunk value's instructions, from before its store to where its read was: Sink)
+            var skip = new bool[n];
+            foreach (var mv in moves.Values) for (int q = mv.from; q <= mv.to; q++) skip[q] = true;
+            var moved = new List<Instr>(n);
+            for (int k = 0; k < n; k++)
+            {
+                if (moves.TryGetValue(k, out var mv))
+                {
+                    for (int q = mv.from; q < mv.to; q++) moved.Add(b[q]);
+                    if (mv.tee) moved.Add(b[mv.to] with { Op = Op.LocalTee, Pos = -1 });
+                    continue;
+                }
+                moved.Add(skip[k] ? nop with { Pos = b[k].Pos } : b[k]);
+            }
+            b = moved; n = b.Count;
         }
         if (!any) return false;
         // compact: no nops; a removed instruction's source position moves to the next one
@@ -378,6 +445,99 @@ static partial class Locals
         f.Body = outl;
         Peephole.Run(f);
         return true;
+    }
+
+    /// <summary>
+    /// A value stored to a local and read later in the same straight-line code, where other values are on the stack
+    /// above it (`T local.set x I local.get x` with T the instructions that make the value): T moves to the read, `I T`,
+    /// when nothing in I changes what T reads, T does nothing I could see or that could happen before an exception of I
+    /// instead of after it, and I neither reads nor writes x. The read was x's last: the store goes; otherwise the store
+    /// becomes a tee there (`I T local.tee x`), when no exception of I is caught where x is read. T reads locals and
+    /// memory and computes, without branching; a T that writes memory, calls or can trap moves only past an I that does
+    /// none of that either. (binaryen's simplify-locals, on the stack form)
+    /// </summary>
+    static bool Sink(List<Instr> b, Flow fl, int i, ref bool[]? dirty, ref Dictionary<int, (int from, int to, bool tee)>? moves, Func<int, int, bool> excReads)
+    {
+        int x = (int)b[i].Imm, n = b.Count;
+        // T: the instructions before the store that make its value, and nothing else
+        int need = 1, s = -1;
+        for (int k = i - 1; k >= 0 && i - k <= MaxSunk; k--)
+        {
+            if (Effect(b[k]) is not { } e) return false;
+            need -= e.push;
+            if (need < 0) return false;
+            need += e.pop;
+            if (need == 0) { s = k; break; }
+        }
+        if (s < 0) return false;
+        if (dirty != null) for (int k = s; k <= i; k++) if (dirty[k]) return false;
+        bool tRead = false, tEffect = false;
+        ulong tLocals0 = 0; List<int>? tLocals = null;
+        for (int k = s; k < i; k++)
+        {
+            var t = b[k];
+            switch (Kind(t))
+            {
+                case SK.Pure: break;
+                case SK.Read: tRead = true; break;
+                case SK.Local:
+                    if (t.Op != Op.LocalGet) return false;
+                    if (t.Imm < 64) tLocals0 |= 1UL << (int)t.Imm; else (tLocals ??= []).Add((int)t.Imm);
+                    break;
+                default: tEffect = true; break;
+            }
+        }
+        bool ReadByT(int y) => y < 64 ? (tLocals0 & (1UL << y)) != 0 : tLocals != null && tLocals.Contains(y);
+        // I: up to the next access to x
+        for (int j = i + 1; j < n && j - i <= MaxSunkOver; j++)
+        {
+            var y = b[j];
+            if (dirty != null && dirty[j]) return false;
+            if (y.Op is Op.LocalGet or Op.LocalSet or Op.LocalTee && (int)y.Imm == x)
+            {
+                if (y.Op != Op.LocalGet) return false;
+                bool tee = Has(fl.LiveOut[j], x);
+                if (tee)
+                    for (int k = i + 1; k < j; k++) if (IsThrowing(b[k]) && excReads(k, x)) return false;
+                dirty ??= new bool[n];
+                for (int k = s; k <= j; k++) dirty[k] = true;
+                (moves ??= [])[j] = (s, i, tee);
+                return true;
+            }
+            switch (Kind(y))
+            {
+                case SK.Pure: break;
+                case SK.Read: if (tEffect) return false; break;
+                case SK.Local:
+                    // (a T that can throw sees the locals as they were: a catch may read them)
+                    if (y.Op != Op.LocalGet && (tEffect || ReadByT((int)y.Imm))) return false;
+                    break;
+                case SK.Write: if (tEffect || tRead) return false; break;
+                default: return false;
+            }
+        }
+        return false;
+    }
+
+    const int MaxSunk = 24, MaxSunkOver = 48;
+
+    enum SK { Pure, Read, Local, Write, Other }
+
+    /// <summary>What an instruction does, for Sink: computes (Pure), reads memory or a global (Read), touches a local
+    /// (Local), writes memory, calls or can trap (Write), or is control flow or what Sink does not model (Other).</summary>
+    static SK Kind(in Instr ins)
+    {
+        var op = ins.Op;
+        if (op is Op.LocalGet or Op.LocalSet or Op.LocalTee) return SK.Local;
+        if (op is Op.I32Const or Op.I64Const or Op.F32Const or Op.F64Const or Op.Nop or Op.Drop or Op.Select) return SK.Pure;
+        if (op is Op.GlobalGet or Op.MemorySize) return SK.Read;
+        if (op is Op.GlobalSet or Op.Call or Op.CallIndirect or Op.MemoryGrow or Op.MemoryCopy or Op.MemoryFill or Op.MemoryInit or Op.DataDrop) return SK.Write;
+        if (op >= Op.I32Load && op <= Op.I64Load32U || op == Op.V128Load) return SK.Read;
+        if (op >= Op.I32Store && op <= Op.I64Store32 || op == Op.V128Store) return SK.Write;
+        // (the divisions and the float-to-integer conversions that trap)
+        if (op is Op.I32DivS or Op.I32DivU or Op.I32RemS or Op.I32RemU or Op.I64DivS or Op.I64DivU or Op.I64RemS or Op.I64RemU) return SK.Write;
+        if (op >= Op.I32TruncF32S && op <= Op.I32TruncF64U || op >= Op.I64TruncF32S && op <= Op.I64TruncF64U) return SK.Write;
+        return Effect(ins) != null ? SK.Pure : SK.Other;
     }
 
     /// <summary>

@@ -140,6 +140,7 @@ static class Peephole
     /// after Run left; `i32.const k ; i32.add` before a load (its offset); a `return` that is the body's last instruction, where the function's end returns the same
     /// values. Each is fewer bytes and the same meaning.</summary>
     static readonly bool s_tidyOffsets = Environment.GetEnvironmentVariable("IL2WASM_TIDY_OFFSETS") != "0";
+    static readonly bool s_tidyEqz = Environment.GetEnvironmentVariable("IL2WASM_NO_TIDY_EQZ") != "1";
 
     public static void FinalTidy(WasmFunction f)
     {
@@ -167,6 +168,12 @@ static class Peephole
                 continue;
             }
             if (ins.Op == Op.LocalGet && o.Count > 0 && o[^1].Op == Op.LocalSet && o[^1].Imm == ins.Imm) { o[^1] = o[^1] with { Op = Op.LocalTee }; continue; }
+            // (`i32.const 0; i32.eq` is `i32.eqz`, two bytes fewer; the same for i64)
+            if (s_tidyEqz && ins.Op is Op.I32Eq or Op.I64Eq && o.Count > 0 && o[^1].Op == (ins.Op == Op.I32Eq ? Op.I32Const : Op.I64Const) && o[^1].Imm == 0 && o[^1].Ref == null)
+            {
+                o[^1] = ins with { Op = ins.Op == Op.I32Eq ? Op.I32Eqz : Op.I64Eqz };
+                continue;
+            }
             // an address plus a constant, loaded from: the constant is the load's offset (a field of an object; an
             // address that wrapped round the 4 GiB end would be no object's)
             if (s_tidyOffsets && ins.Op is >= Op.I32Load and <= Op.I64Load32U && o.Count >= 2 && o[^1].Op == Op.I32Add && o[^2].Op == Op.I32Const && o[^2].Ref == null

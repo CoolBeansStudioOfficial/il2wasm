@@ -25,6 +25,7 @@ static class Branches
         for (int round = 0; round < 8; round++)
         {
             bool swept = SweepDead(f.Body);
+            if (!s_noDeadEnds && DeadEnds(f.Body)) swept = true;
             if (!Round(f) && !swept) break;
         }
     }
@@ -53,6 +54,84 @@ static class Branches
         }
         if (w == n) return false;
         b.RemoveRange(w, n - w);
+        return true;
+    }
+
+    static readonly bool s_noDeadEnds = Environment.GetEnvironmentVariable("IL2WASM_NO_DEAD_ENDS") == "1";
+
+    /// <summary>The code after a construct whose end nothing reaches (its body ends in a transfer, an if's both arms do,
+    /// and no branch targets it: `if … return else … return end; br 1`) goes up to the end (or `else`) of the construct
+    /// around it, one `unreachable` in its place: the stack there is the one the construct's type says, which what follows
+    /// may not consume as written.</summary>
+    static bool DeadEnds(List<Instr> b)
+    {
+        int n = b.Count;
+        var targeted = new bool[n];
+        var ctl = new List<int>();
+        bool anyEnd = false;
+        for (int i = 0; i < n; i++)
+        {
+            var ins = b[i];
+            void Mark(long depth) { int k = ctl.Count - 1 - (int)depth; if (k >= 0) targeted[ctl[k]] = true; }
+            switch (ins.Op)
+            {
+                case Op.TryTable:
+                    foreach (var c in ((TryTableInfo)ins.Ref!).Catches) Mark(c.Label);
+                    ctl.Add(i);
+                    break;
+                case Op.Block: case Op.Loop: case Op.If: ctl.Add(i); break;
+                case Op.End: if (ctl.Count > 0) ctl.RemoveAt(ctl.Count - 1); break;
+                case Op.Br: case Op.BrIf: Mark(ins.Imm); break;
+                case Op.BrTable: foreach (var d in (int[])ins.Ref!) Mark(d); Mark(ins.Imm); break;
+                case Op.Return: case Op.Unreachable: case Op.Throw: case Op.ThrowRef: anyEnd = true; break;
+            }
+        }
+        if (!anyEnd) return false;
+        var st = new Stack<(int open, bool deadAtOpen, bool thenFalls, bool hasElse)>();
+        bool unreach = false, changed = false;
+        var o = new List<Instr>(n);
+        for (int i = 0; i < n; i++)
+        {
+            var ins = b[i];
+            o.Add(ins);
+            switch (ins.Op)
+            {
+                case Op.Block: case Op.Loop: case Op.If: case Op.TryTable: st.Push((i, unreach, false, false)); break;
+                case Op.Else:
+                    {
+                        var t = st.Pop();
+                        st.Push((t.open, t.deadAtOpen, !unreach, true));
+                        unreach = t.deadAtOpen;
+                        break;
+                    }
+                case Op.End:
+                    {
+                        if (st.Count == 0) break;
+                        var t = st.Pop();
+                        var op = b[t.open].Op;
+                        bool reach = !t.deadAtOpen && (targeted[t.open] && op != Op.Loop || !unreach || op == Op.If && (!t.hasElse || t.thenFalls));
+                        unreach = !reach;
+                        if (reach || t.deadAtOpen) break;
+                        // (newly dead: what follows, to the end or else of the construct around it)
+                        int depth = 0, j = i + 1;
+                        for (; j < n; j++)
+                        {
+                            var oj = b[j].Op;
+                            if (oj is Op.Block or Op.Loop or Op.If or Op.TryTable) depth++;
+                            else if (oj == Op.End) { if (depth == 0) break; depth--; }
+                            else if (oj == Op.Else && depth == 0) break;
+                        }
+                        if (j == i + 1 || j == i + 2 && b[i + 1].Op == Op.Unreachable) break;
+                        o.Add(new Instr { Op = Op.Unreachable, Pos = -1 });
+                        changed = true;
+                        i = j - 1;
+                        break;
+                    }
+                case Op.Br: case Op.BrTable: case Op.Return: case Op.Unreachable: case Op.Throw: case Op.ThrowRef: unreach = true; break;
+            }
+        }
+        if (!changed) return false;
+        b.Clear(); b.AddRange(o);
         return true;
     }
 
