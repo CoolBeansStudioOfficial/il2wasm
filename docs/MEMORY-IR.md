@@ -135,8 +135,12 @@ returns. An exception that reaches an export is caught and reported (SPEC 6.2), 
 ### 2.2 Per value: borrow source path
 
 `BorrowPath = (Root, Steps)`. `Root` is `Arg(i)` (guaranteed by the caller's convention), `Val(n)` (an Owned SSA value
-of this body), `Static(k)`, or `Var(slot)` (an IL local held in the frame). `Steps` has at most `MaxSteps` = **3**
-entries, each `Field(f)` or `Elem(T)` (Lobster's prefix rule, R3).
+of this body), `Static(k)`, or `Var(slot)` (an IL local held in the frame). `Steps` has at most `MaxSteps` = **4**
+entries, each `Field(f)` or `Elem(T)` (Lobster's prefix rule, R3). Four, not three: a field of an element of a list
+held in a field (`this._list._items[i].Tag`, tools/frames-threads' churn) is four steps, and at three it was a generic
+value, retained and released around its one use; in a threaded build that pair is atomic when the field's objects
+may be shared (strings, 6.3), 97% of the churn's count operations and 2.7x its frame time. Longer paths cost no
+compile time measured (the frames-threads program: 18 s either way); six gained nothing over four.
 
 - A value from a longer path, or from anything that is not a path, is a **generic** value and is always `Owned`.
   Lobster's generic borrow is unsound.
