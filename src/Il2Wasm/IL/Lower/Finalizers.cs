@@ -11,10 +11,10 @@ namespace Il2Wasm.IL.Lower;
 // Finalizers and weak references (SPEC 4.4), through the runtime the operation-tree front end drove
 // (Boundary/ObjectMarks.cs, GC.Mono.cs, GCHandle.Mono.cs, DependentHandle.cs): the compiler's part is the destroy
 // path. An object of a class with a finalizer, at its last release:
-//   - ObjectMarks.OnFinalize clears the short weak handles to it (before the finalizer, as .NET clears them) and
-//     says whether GC.SuppressFinalize skipped the finalizer;
-//   - unless it was finalized before (Rt.FinalizedBit: an object its finalizer brought back is not finalized again
-//     unless GC.ReRegisterForFinalize asks), the finalizer runs with a temporary count of 1; if the count is more
+//   - ObjectMarks.OnFinalize clears the short weak handles to it (before the finalizer, as .NET clears them);
+//   - unless it was finalized before or GC.SuppressFinalize skipped it (Rt.FinalizedBit, the header bit CoreCLR's
+//     BIT_SBLK_FINALIZER_RUN is: an object its finalizer brought back is not finalized again unless
+//     GC.ReRegisterForFinalize asks), the finalizer runs with a temporary count of 1; if the count is more
 //     afterwards, the finalizer stored the object somewhere and it lives on (the temporary count goes like any);
 //   - ObjectMarks.OnDestroy clears what is left (handles that track resurrection, a ConditionalWeakTable's entries);
 //   - then its references are released and its memory freed.
@@ -142,7 +142,48 @@ public sealed partial class IlCompiler
         var at = new int[blocks.Count];
         for (int k = 0; k < blocks.Count; k++) { at[k] = total; total += (blocks[k].size + 7) & ~7; }
         var save = NamedStatic("rt.fin.statics", Math.Max(8, total), 8);
-        // rt.swap_bytes(a, b, n): n bytes at a and at b exchanged (words, then the bytes left)
+        // (a block of up to SwapUnroll bytes is exchanged by loads and stores written out here, eight bytes at a time:
+        // a finalizer's swap is a few nanoseconds; a larger block by rt.swap_bytes, a loop)
+        WasmFunction? swap = blocks.Any(b => b.size > SwapUnroll) ? SwapBytesFn() : null;
+        var e = new Emitter(_finSwap);
+        int a = e.AddLocal(ValType.I32), t64 = e.AddLocal(ValType.I64), t32 = e.AddLocal(ValType.I32);
+        for (int k = 0; k < blocks.Count; k++)
+        {
+            int size = blocks[k].size;
+            if (size > SwapUnroll)
+            {
+                blocks[k].cur(e);
+                e.I32Addr(save, at[k]);
+                e.I32(size);
+                e.Call(swap!);
+                continue;
+            }
+            blocks[k].cur(e);
+            e.Set(a);
+            for (int o = 0; o < size;)
+            {
+                var (load, store, n, tmp) = (size - o) switch
+                {
+                    >= 8 => (WOp.I64Load, WOp.I64Store, 8, t64),
+                    >= 4 => (WOp.I32Load, WOp.I32Store, 4, t32),
+                    >= 2 => (WOp.I32Load16U, WOp.I32Store16, 2, t32),
+                    _ => (WOp.I32Load8U, WOp.I32Store8, 1, t32),
+                };
+                // (t = cur[o]; cur[o] = save[o]; save[o] = t)
+                e.Get(a); e.Load(load, o); e.Set(tmp);
+                e.Get(a); e.I32Addr(save, at[k] + o); e.Load(load); e.Store(store, o);
+                e.I32Addr(save, at[k] + o); e.Get(tmp); e.Store(store);
+                o += n;
+            }
+        }
+    }
+
+    /// <summary>The largest block of thread statics rt.fin_swap exchanges without a loop.</summary>
+    const int SwapUnroll = 128;
+
+    /// <summary>rt.swap_bytes(a, b, n): n bytes at a and at b exchanged (words, then the bytes left).</summary>
+    WasmFunction SwapBytesFn()
+    {
         var swap = Module.AddFunction("rt.swap_bytes", new FuncType([ValType.I32, ValType.I32, ValType.I32], []));
         {
             var w = new Emitter(swap);
@@ -166,14 +207,7 @@ public sealed partial class IlCompiler
             w.Get(2); w.I32(1); w.Op(WOp.I32Sub); w.Set(2);
             w.Br(top2); w.End(); w.End();
         }
-        var e = new Emitter(_finSwap);
-        for (int k = 0; k < blocks.Count; k++)
-        {
-            blocks[k].cur(e);
-            e.I32Addr(save, at[k]);
-            e.I32(blocks[k].size);
-            e.Call(swap);
-        }
+        return swap;
     }
 
     static readonly bool s_noInlineMarksCheck = System.Environment.GetEnvironmentVariable("IL2WASM_NO_INLINE_MARKS_CHECK") == "1";

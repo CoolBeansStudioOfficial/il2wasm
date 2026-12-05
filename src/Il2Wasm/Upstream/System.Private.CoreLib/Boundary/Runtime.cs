@@ -2458,6 +2458,16 @@ namespace Il2Wasm.Runtime
         /// made reachable again lives on and is not finalized a second time, unless GC.ReRegisterForFinalize asks.</summary>
         public const int FinalizedBit = 0x20000000;
 
+        /// <summary>GC.SuppressFinalize: the finalized bit set, so the object's destruction skips its finalizer (an
+        /// immortal object, whose word never changes, is never destroyed).</summary>
+        public static void SetFinalized(object o)
+        {
+            int a = AddressOf(o);
+            if (Mem.LoadI32(a) is <= 0 and >= -1) return;
+            ref int w = ref Mem.RefI32(a + 8);
+            while (true) { int v = Atomic.Load32(ref w); if ((v & FinalizedBit) != 0 || Atomic.CompareExchange32(ref w, v, v | FinalizedBit) == v) break; }
+        }
+
         public static void ClearFinalized(object o)
         {
             ref int w = ref Mem.RefI32(AddressOf(o) + 8);

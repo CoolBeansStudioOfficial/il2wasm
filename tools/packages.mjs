@@ -3,7 +3,7 @@
 //   node tools/packages.mjs [native|managed] [--checked-only]
 // Probes: stj (SysJsonProbe: System.Text.Json with its source generator), native (PInvokeProbe: the native library), managed (PackagesProbe: System.Collections.Immutable), json (JsonProbe: Newtonsoft.Json; opt-in, its compile needs over 8 GB today).
 // Steps: the native library (tests/Packages/NativeLib/nativelib.c) built twice with Emscripten's clang: a WASM side
-// module (shared memory) and, for the .NET oracle, a Windows DLL; packed with its managed wrapper into a local feed
+// module (shared memory) and, for the .NET oracle, a Windows DLL and a linux-x64 shared library; packed with its managed wrapper into a local feed
 // at a version from the sources' hash; the probe (tests/Packages/PInvokeProbe) built and run under .NET; then
 // `il2wasm <project>` and the module run on host/run.mjs. Everything is written under tests/out/packages.
 // Environment: EMSDK (default C:/tools/emsdk), IL2WASM_FRAMEWORK (else artifacts/framework here or in the main checkout).
@@ -46,6 +46,9 @@ if (needNative) must(exe('clang'), ['--target=wasm32', '-O2', '-fPIC', '-nostdli
   '-Wl,-shared', '-Wl,--shared-memory', '-Wl,--no-entry', '-Wl,--export-dynamic', '-o', join(out, 'native', 'nativelib.wasm'), src]);
 if (needNative) must(exe('clang'), ['--target=x86_64-pc-windows-msvc', '-O2', '-c', '-o', join(out, 'native', 'nativelib.obj'), src]);
 if (needNative) must(exe('lld'), ['-flavor', 'link', '-dll', '-noentry', '-nodefaultlib', '-out:' + join(out, 'native', 'nativelib.dll'), join(out, 'native', 'nativelib.obj')]);
+// (and for an oracle on Linux, a linux-x64 shared library)
+if (needNative) must(exe('clang'), ['--target=x86_64-unknown-linux-gnu', '-O2', '-fPIC', '-c', '-o', join(out, 'native', 'nativelib.o'), src]);
+if (needNative) must(exe('lld'), ['-flavor', 'gnu', '-shared', '-o', join(out, 'native', 'libnativelib.so'), join(out, 'native', 'nativelib.o')]);
 // 2. the package, at a version from what is in it
 const hash = createHash('sha256');
 for (const f of ['nativelib.c', 'NativeLib.cs', 'NativeLib.csproj']) hash.update(readFileSync(join(libDir, f)));

@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- A package with managed code and a native library (SPEC 8, proof 2): nativelib's WASM build (a side module) for
-       il2wasm and its Windows build for the .NET oracle, both under runtimes/. tools/packages.mjs builds the native
+       il2wasm and its Windows and linux-x64 builds for the .NET oracle, both under runtimes/. tools/packages.mjs builds the native
        files into $(NativeOut) and packs this with a version from their content ($(NativeLibVersion)). -->
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
@@ -16,5 +16,6 @@
   <ItemGroup>
     <None Include="$(NativeOut)/nativelib.wasm" Pack="true" PackagePath="runtimes/browser-wasm/native/" />
     <None Include="$(NativeOut)/nativelib.dll" Pack="true" PackagePath="runtimes/win-x64/native/" />
+    <None Include="$(NativeOut)/libnativelib.so" Pack="true" PackagePath="runtimes/linux-x64/native/" />
   </ItemGroup>
 </Project>

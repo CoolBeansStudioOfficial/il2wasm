@@ -31,6 +31,11 @@ static unsafe class Program
         Console.WriteLine($"strlen8 {NativeLib.nl_strlen8("hello")} null {NativeLib.nl_strlen8(null)}");
         Console.WriteLine($"strlen16 {NativeLib.nl_strlen16("héllo")}");
         Console.WriteLine($"utf8 bytes {NativeLib.Utf8ByteSum("é€")}");
+        // (UTF-8 and UTF-16 arguments: null, empty, past ASCII, surrogate pairs and lone surrogates, and lengths about
+        // the 256 chars below which il2wasm's stub converts on the stack rather than in a heap block)
+        foreach (var t in new[] { null, "", "a", "héllo wörld", "\u20AC\uD83D\uDE00!", "x\uD800y", "\uDC00", "end\uD83D", new string('a', 255), new string('b', 256),
+                                  new string('c', 257), new string('d', 300) + "é", new string('é', 256), new string('\u20AC', 257), "\0inside" })
+            Console.WriteLine($"utf8 {t?.Length ?? -1}: length {NativeLib.Utf8Length(t)} sum {(t == null ? 0 : NativeLib.Utf8ByteSum(t))} utf16 length {NativeLib.Utf16Length(t)}");
         Console.WriteLine($"even {NativeLib.nl_is_even(4)} {NativeLib.nl_is_even(5)} odd {NativeLib.nl_is_odd(4)} {NativeLib.nl_is_odd(5)}");
         Console.WriteLine($"upper {NativeLib.nl_upper('q')}{NativeLib.nl_upper('Z')}");
         Console.WriteLine($"point sum {NativeLib.nl_point_sum(new Point { X = 3, Y = 4 })}");

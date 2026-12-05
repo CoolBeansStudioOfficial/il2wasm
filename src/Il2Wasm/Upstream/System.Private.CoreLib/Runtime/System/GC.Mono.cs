@@ -258,8 +258,9 @@ namespace System
         // il2wasm: no collector; counting frees objects as they become unreachable
         public static void WaitForPendingFinalizers() { }
 
-        // il2wasm: no collector; counting frees objects as they become unreachable
-        private static void _SuppressFinalize(object o) => Il2Wasm.Runtime.ObjectMarks.Set(o, Il2Wasm.Runtime.ObjectMarks.FinalizerSuppressed);
+        // il2wasm: the object's header says its finalizer has run (Rt.FinalizedBit), as CoreCLR's GC.SuppressFinalize
+        // sets BIT_SBLK_FINALIZER_RUN: its destruction skips the finalizer, and no table is looked up
+        private static void _SuppressFinalize(object o) => Il2Wasm.Runtime.Rt.SetFinalized(o);
 
         public static void SuppressFinalize(object obj)
         {
@@ -268,11 +269,7 @@ namespace System
         }
 
         // il2wasm: no collector; counting frees objects as they become unreachable
-        private static void _ReRegisterForFinalize(object o)
-        {
-            Il2Wasm.Runtime.ObjectMarks.Clear(o, Il2Wasm.Runtime.ObjectMarks.FinalizerSuppressed);
-            Il2Wasm.Runtime.Rt.ClearFinalized(o);
-        }
+        private static void _ReRegisterForFinalize(object o) => Il2Wasm.Runtime.Rt.ClearFinalized(o);
 
         public static void ReRegisterForFinalize(object obj)
         {

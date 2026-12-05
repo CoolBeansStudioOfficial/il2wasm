@@ -91,14 +91,14 @@ namespace Il2Wasm.Runtime
     }
 
     /// <summary>
-    /// Per-object flags kept beside the heap, by address (section 4.4): a weak GC handle's target, an object whose
-    /// finalizer GC.SuppressFinalize skipped. When a marked object's count reaches zero, the destroy path
-    /// (rt.on_destroy, compiled in only when the program sets a mark) clears the weak handles to it before its
-    /// finalizer would run, as .NET's short weak references are cleared, and skips a suppressed finalizer.
+    /// Per-object flags kept beside the heap, by address (section 4.4): a weak GC handle's target. When a marked
+    /// object's count reaches zero, the destroy path (rt.on_destroy, compiled in only when the program sets a mark)
+    /// clears the weak handles to it before its finalizer would run, as .NET's short weak references are cleared.
+    /// (GC.SuppressFinalize is no mark: it sets the finalized bit of the object's header, Rt.SetFinalized.)
     /// </summary>
     public static class ObjectMarks
     {
-        public const int Weak = 1, FinalizerSuppressed = 2;
+        public const int Weak = 1;
         /// <summary>Bit 30 of an object's hash word: it has (or had) a mark, so its destruction looks it up; every other
         /// object's destruction skips the table and its lock. (The identity hash leaves the bit out: Rt.HashOf.)</summary>
         internal const int MarkedBit = 0x40000000;
@@ -177,8 +177,8 @@ namespace Il2Wasm.Runtime
         /// <summary>The object at `addr` is about to be finalized (it has a finalizer, and no reference is left): the
         /// short weak handles to it are cleared, as .NET clears them before the finalizer; the handles that track
         /// resurrection and the dependent handles (a ConditionalWeakTable's entries) stay until the object is
-        /// freed (OnDestroy, after the finalizer, unless the finalizer brought the object back). 0 if the
-        /// finalizer must not run (GC.SuppressFinalize).</summary>
+        /// freed (OnDestroy, after the finalizer, unless the finalizer brought the object back). 1: the
+        /// finalizer may run (GC.SuppressFinalize is the header's finalized bit, which the caller checks).</summary>
         public static int OnFinalize(int addr)
         {
             if (s_count == 0 || t_busy != 0) return 1;
@@ -197,10 +197,10 @@ namespace Il2Wasm.Runtime
             Rt.RuntimeUnlock();
             if (!has) return 1;
             if (weak && WeakSlots.Cleared(addr, false)) SetAt(addr, Weak);
-            return (f & FinalizerSuppressed) != 0 ? 0 : 1;
+            return 1;
         }
 
-        /// <summary>The object at `addr` is dying: clear weak handles to it; 0 if its finalizer must not run.</summary>
+        /// <summary>The object at `addr` is dying: clear the weak handles to it (the result is 1: GC.SuppressFinalize is the header's finalized bit).</summary>
         public static int OnDestroy(int addr)
         {
             if (s_count == 0 || t_busy != 0) return 1;
@@ -213,7 +213,7 @@ namespace Il2Wasm.Runtime
             Rt.RuntimeUnlock();
             if (!has) return 1;
             if ((f & Weak) != 0) WeakSlots.Cleared(addr, true);
-            return (f & FinalizerSuppressed) != 0 ? 0 : 1;
+            return 1;
         }
     }
 

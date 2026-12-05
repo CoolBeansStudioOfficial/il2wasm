@@ -373,12 +373,43 @@ public sealed partial class IlCompiler
                         e.Set(c); e.Get(c); e.I32(0x3F); e.Get(c); e.I32(0x80); e.Op(WOp.I32LtU); e.Op(WOp.Select);
                     }
                     break;
-                case MK.StringUtf8:
                 case MK.StringUtf16:
                     {
-                        var conv = CoreMethod("System.Runtime.InteropServices", "Marshal", p.Kind == MK.StringUtf8 ? "StringToCoTaskMemUTF8" : "StringToCoTaskMemUni");
-                        e.Get(i); e.Call(FunctionFor(conv));
-                        temps.Add((l, p));
+                        // (pinned, as the CLR passes an [In] LPWStr: the address of the string's own chars, which end in
+                        // a 0 char; null is a null pointer. No copy, nothing to free; the caller holds the string for the call)
+                        e.Get(i); e.I32(StringCharsOffset); e.Op(WOp.I32Add); e.I32(0); e.Get(i); e.Op(WOp.Select);
+                        break;
+                    }
+                case MK.StringUtf8:
+                    {
+                        // (a string of up to PInvokeStrings.StackChars chars into a buffer on the module's stack, as the
+                        // CLR's stubs use a stack buffer for a short string; a longer one into Marshal.StringToCoTaskMemUTF8's
+                        // block, freed after the call; null is a null pointer)
+                        if (savedSp < 0) { savedSp = e.AddLocal(ValType.I32); e.GGet(StackPointer); e.Set(savedSp); }
+                        int heap = e.AddLocal(ValType.I32), len = e.AddLocal(ValType.I32);
+                        e.I32(0); e.Set(l);
+                        e.Get(i);
+                        e.If();
+                        {
+                            e.Get(i); e.Load(WOp.I32Load, StringLengthOffset); e.Set(len);
+                            e.Get(len); e.I32(StackStringChars); e.Op(WOp.I32LeU);
+                            e.If();
+                            {
+                                // ((len + 1) * 3 + 1 bytes, rounded up to 16)
+                                e.GGet(StackPointer); e.Get(len); e.I32(3); e.Op(WOp.I32Mul); e.I32(4 + 15); e.Op(WOp.I32Add); e.I32(-16); e.Op(WOp.I32And); e.Op(WOp.I32Sub);
+                                e.Tee(l); e.GSet(StackPointer);
+                                e.Get(i); e.Get(l); e.Call(FunctionFor(CoreMethod("Il2Wasm.Runtime", "PInvokeStrings", "Write")));
+                            }
+                            e.Else();
+                            {
+                                e.Get(i); e.Call(FunctionFor(CoreMethod("System.Runtime.InteropServices", "Marshal", "StringToCoTaskMemUTF8")));
+                                e.Tee(l); e.Set(heap);
+                            }
+                            e.End();
+                        }
+                        e.End();
+                        e.Get(l);
+                        temps.Add((heap, p));
                         break;
                     }
                 case MK.Array:
@@ -444,13 +475,20 @@ public sealed partial class IlCompiler
             int keep = -1;
             if (hasResult) { keep = e.AddLocal(Sig(m).Results[0]); e.Set(keep); }
             var free = CoreMethod("System.Runtime.InteropServices", "Marshal", "FreeCoTaskMem");
-            foreach (var (l, _) in temps) { e.Get(l); e.Call(FunctionFor(free)); }
+            foreach (var (l, _) in temps) { e.Get(l); e.If(); e.Get(l); e.Call(FunctionFor(free)); e.End(); }
             if (savedSp >= 0) { e.Get(savedSp); e.GSet(StackPointer); }
             if (hasResult) e.Get(keep);
         }
         if (setLastError && TryCoreMethod("System.Runtime.InteropServices", "Marshal", "SetLastPInvokeError") is { } set) { int keep2 = -1; if (hasResult) { keep2 = e.AddLocal(Sig(m).Results[0]); e.Set(keep2); } e.I32(0); e.Call(FunctionFor(set)); if (hasResult) e.Get(keep2); }
         return f;
     }
+
+    /// <summary>The longest string a stub converts to UTF-8 on the module's stack (PInvokeStrings.StackChars).</summary>
+    const int StackStringChars = 256;
+
+    /// <summary>Where a string's chars start, and its length (String._firstChar, String._stringLength).</summary>
+    int StringCharsOffset => IlContext.FieldOffset(((MetadataType)_ctx.GetWellKnownType(WellKnownType.String)).GetField("_firstChar"u8)!);
+    int StringLengthOffset => IlContext.FieldOffset(((MetadataType)_ctx.GetWellKnownType(WellKnownType.String)).GetField("_stringLength"u8)!);
 
     /// <summary>Marshal.PtrToStringUTF8(IntPtr) or PtrToStringUni(IntPtr): the overload of one parameter.</summary>
     MethodDesc StringConverter(string name)
