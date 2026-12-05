@@ -43,7 +43,12 @@ The bar is that every NetWasm case passes, apart from timing the spec allows. Op
    - 17 cases now have a second .NET answer from the linux-x64 oracle (the netwasm-oracle workflow). Rerun them
      against the merged oracle: some may pass now.
    - Compile timeouts on the ComponentModel, Runtime and Text.Json library cases.
-   - ImageSharp's WebP output: check it against 64-bit .NET.
+   - sut:imagesharp: every line but `webp lossy` matches. il2wasm prints 756 bytes (DE08B386…). That is exactly what
+     .NET prints with `DOTNET_EnableHWIntrinsic=0` (the oracle's noHwIntrinsics record). .NET with intrinsics on
+     prints 760 (5954BA5E…). Turning off AVX, AVX2, AVX-512, SSSE3, SSE4.1 or FMA one at a time leaves it at 760; only
+     turning all intrinsics off gives 756. So the 760 comes from ImageSharp's x86 vector path (Sse2 and up, which .NET
+     11 x64 cannot turn off one by one), and its scalar path, the one il2wasm takes, gives 756. The answer depends on
+     the hardware. This is the owner's call: it is not a compiler bug.
    - Cases that need native libraries.
 
    `node tools/netwasm-triage.mjs` sorts the failures of the last run.

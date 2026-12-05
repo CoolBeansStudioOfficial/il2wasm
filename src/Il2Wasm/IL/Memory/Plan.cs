@@ -824,11 +824,18 @@ public static class Plan
                         }
                     }
                     var live = new HashSet<Node>(outSet);
+                    // (a value made later in the block is no keep of an earlier node: it does not exist there yet. A
+                    // variable's address is one node for all its reads, and its bases are whatever any write through it
+                    // put there: `s.ToArray()` in a loop reads s's length, then makes the array and copies into it
+                    // through s's address. Live above its own definition, the array's last use came before it was made,
+                    // and it was released right after the copy, before the phi that carries it out was read)
+                    var later = new HashSet<Node>();
                     for (int i = b.Code.Count - 1; i >= 0; i--)
                     {
                         var n = b.Code[i];
                         live.Remove(n);
-                        foreach (var a in n.A) foreach (var k in K(a)) if (!Skip(k, n)) live.Add(k);
+                        later.Add(n);
+                        foreach (var a in n.A) foreach (var k in K(a)) if (!Skip(k, n) && !later.Contains(k)) live.Add(k);
                     }
                     foreach (var phi in b.Phis) live.Remove(phi);
                     if (!outSet.SetEquals(_liveOut[b])) { _liveOut[b] = outSet; changed = true; }
@@ -885,9 +892,11 @@ public static class Plan
             }
             var afters = new List<Node>[code.Count];
             var befores = new List<Node>[code.Count];
+            var later = new HashSet<Node>();
             for (int i = code.Count - 1; i >= 0; i--)
             {
                 var n = code[i];
+                later.Add(n);
                 var after = new List<Node>();
                 var before = new List<Node>();
                 if (Owned(n) && !live.Contains(n) && !n.IsTerminator)
@@ -946,7 +955,9 @@ public static class Plan
                     foreach (var v in Keep(a))
                     {
                         // (a keeper taken after a call is a base of the call's result, but not of its own take)
-                        if (v == a || Skip(v, n) || !seen.Add(v)) continue;
+                        // (nor a value made later in the block: a span local read before the array copied into it
+                        // through its address is made, `s.ToArray()` in a loop, does not hold that array yet)
+                        if (v == a || Skip(v, n) || later.Contains(v) || !seen.Add(v)) continue;
                         if (!live.Contains(v))
                         {
                             if (n.Op == Opc.Ret && !IsRef(a) && KeepCase(v, a)) (kept ??= []).Add(v);
