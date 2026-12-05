@@ -35,6 +35,18 @@ profiles (V8 --cpu-prof) put the time in JoinOwned, AllocObjectArena, ArenaVisit
 (tree), ArenaDestroyPlain, LinkMembers and ArenaLink (linked_list). The lasting point: the cost of cycle-capable
 types is in the fallback's links, so the lever is proving types acyclic (Memory/Groups.cs), not tuning the arena.
 
+That no longer holds for the bench (2026-12-05): with `IL2WASM_NO_GROUPS=1` bench tree and linked_list did not change,
+because TreeNode and ListNode are proven acyclic now; their cost against NativeAOT is allocation and destruction. On
+the desk (65,535 nodes): build 5.1 ns a node, walk 3.2, free 5.5; a 65,536-node ListNode chain builds at 7.0 and frees
+at 5.7. V8's profile puts the free in `rt.destroy`, `rt.alloc24`, `FreeObject` and `MapGet` (FreeSmallOld's page
+test); MapGet written out in FreeSmallOld changed nothing measurable. The frames tree and frames-threads tparts are
+part lists (Entity's Parent and its List of children): their protocol, not the arena, is the cost there (about 1.85x
+a plain tree's build and 1.36x its replace).
+
+Plain trees without parent links (a child array, or a List of children) were cycle-capable and went to the arena, 3 to
+5 times slower; tree stores (MEMORY-IR 5.2) prove them acyclic. Desk, a tree of 3,906 nodes built and 100 subtrees of
+31 replaced: child array build 290 to 41 us, replace 333 to 70; List children build 715 to 97, replace 805 to 225.
+
 ## Codegen rules the engine imposes
 
 These are properties of V8's optimizing tier that the code the compiler writes has to respect. We cannot set the

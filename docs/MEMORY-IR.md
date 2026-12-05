@@ -497,12 +497,21 @@ store in a method outside the solution (a late import) is not seen; its kind is 
 ### 5.2 The proofs (`Memory/Groups.cs`)
 
 Each store site gets a `StoreReason`: `Acyclic`, `Fresh`, `Construction`, `FreshParameter`, `Iso`, `Down`, `FreshBelow`,
-`Reversal`, `Null`, `Persistent`, `Fallback`. Coverage per site is this table (`IL2WASM_GROUPS_TRACE=1` reports it;
+`Reversal`, `Tree`, `Null`, `Persistent`, `Fallback`. Coverage per site is this table (`IL2WASM_GROUPS_TRACE=1` reports it;
 `IL2WASM_GROUPS_DUMP=file` lists every site, sorted).
 
 - **(c) Store down a structure.** `x.F = v` with v read out of x by field or element reads (`Below(x, d)`, d >= 1) cannot
   close a cycle. `FreshBelow` is a fresh value holding only what was read out of the container. `Reversal` is a list
-  reversed in place over the nodes of one chain.
+  reversed in place over the nodes of one chain.  What fills the fresh value counts too: its own stores, Array.Copy and the runtime's item moves into it (the source
+  must be the container or read out of it), and no call that keeps it in (it may store anything: c230).
+- **Tree stores** (`Memory/TreeStores.cs`). `c.F = v` or `c[i] = v` where v is the result of a builder call used only by
+  this store, or a parameter every caller passes such a result for, used at most once on any path and not in a protected
+  region. A builder returns only new objects that refer to new objects, inert ones (null, strings, value arrays, empty
+  arrays), objects of types on no cycle, or persistent statics' objects, and lets no new object out. A read out of a new
+  object is new only where no builder stores a non-inert old value into that field or element (else it may be the old
+  object, NewRead, c231); the sites are checked again with the final sets before the unproven stores close their hubs.
+  Recursive builders (`e.Kids[i] = Build(d - 1)`, `e.Children.Add(Build(d - 1))` through List's own Add and growth,
+  `n.Left = Build(d - 1)`) make child-array and List-children trees acyclic (c232). `IL2WASM_NO_TREE_STORES=1`.
 - **(d) Fresh and isolated stores.** A store into a container that has not escaped at that point (dominance plus the
   escape fact), including a parameter every caller passes a fresh object for (`FreshParameter`), or of an isolated value
   (a structure made only of objects the code created). The site still exists for later stores.
