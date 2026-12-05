@@ -142,8 +142,14 @@ static partial class Locals
     {
         var b = f.Body;
         int n = b.Count;
+        int level = 0;
         for (int k = 0; k + 1 < n; k++)
         {
+            // (the function's own handler: a try at its top level, whose handler runs to the function's end)
+            int at = level;
+            if (b[k].Op is Op.Block or Op.Loop or Op.If or Op.TryTable) level++;
+            else if (b[k].Op == Op.End) level--;
+            if (at != 0) continue;
             if (b[k].Op != Op.Block || b[k].Ref is not ValType.ExnRef || b[k + 1].Op != Op.TryTable) continue;
             if (b[k + 1].Ref is not TryTableInfo { Catches: [{ Kind: 3, Label: 0 }] }) continue;
             int e = fl.Match[k + 1];

@@ -117,7 +117,7 @@ static class EndToEnd
                 if (at >= 0) { live = int.Parse(actual[(at + 6)..].Trim()); actual = actual[..at]; }
                 c.Info($"{name}: {wasm.Length} bytes, {live} blocks live at the end");
             }
-            catch (Exception e) { actual = "(compile failed) " + e.Message; }
+            catch (Exception e) { actual = "(compile failed) " + e.Message + (Environment.GetEnvironmentVariable("IL2WASM_TRACE") != null ? e.StackTrace : ""); }
             if (live >= 0) c.Eq($"{name}: blocks live at the end (no leak, nothing freed twice)", live, expectLive);
             if (actual != expected)
             {
