@@ -427,6 +427,8 @@ internal sealed class WasmModule
             Locals.MayThrow = ComputeMayThrow();
             try { EachFunction(f => { if (Locals.NullReleases(f)) Locals.Run(f); Locals.Sinking(f); }); }
             finally { Locals.MayThrow = null; }
+            // (the handlers' release lists, through one function per count: Unwind.cs)
+            Unwind.Run(this);
             Step("float stores, no return");
             if (!s_noMerge) MergeIdenticalBodies();
             foreach (var f in Functions) ResolveForwards(f);
