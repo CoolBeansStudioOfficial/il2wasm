@@ -1,7 +1,10 @@
-// PENDING (WIP, work/nw-libraries): fails, writes {9,"Grace"}; JsonPropertyInfo.EscapedNameSection reads null after ValidateAndCachePropertyName set it (NameAsUtf8Bytes is fine). Move back to FrameworkPrograms when fixed.
-// System.Text.Json with metadata built the way the source generator builds it (JsonMetadataServices, no reflection):
-// each property's name section ("Id":) must be written before its value, and read back.
-// (NetWasm's System.Text.Json and System.Net.Http.Json library cases wrote {9,"Grace"} for {"Id":9,"Name":"Grace"}.)
+// PENDING (work/nw-libraries): JsonTypeInfo.CreateJsonTypeInfo<T> asks the reflection resolver for T's converter, and
+// ObjectConverterFactory makes SmallObjectWithParameterizedConstructorConverter`5<Person, int, string, object, object> with
+// MakeGenericType from the constructor's parameter types at run time: an instantiation over a value type the program never
+// makes, so il2wasm throws PlatformNotSupportedException ("not a type the program makes"). .NET's JIT makes it; NativeAOT
+// would need the instantiation found at compile time too. Split from f740 (whose property names now pass).
+// The contract-customisation API over metadata built the way the source generator builds it: a property added to a
+// JsonTypeInfo writes its name section ("Number":) like the generated ones.
 using System;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -46,13 +49,6 @@ static class Program
 {
     static void Main()
     {
-        var options = new JsonSerializerOptions { TypeInfoResolver = new Resolver() };
-        string json = JsonSerializer.Serialize(new Person(9, "Grace"), options);
-        Console.WriteLine(json);
-        Person back = JsonSerializer.Deserialize<Person>("{\"Id\":7,\"Name\":\"Ada\"}", options)!;
-        Console.WriteLine(back);
-        Console.WriteLine(JsonSerializer.Deserialize<Person>(json, options));
-
         // the contract-customisation API: the same property-name section
         var custom = JsonTypeInfo.CreateJsonTypeInfo<Person>(new JsonSerializerOptions { TypeInfoResolver = new Resolver() });
         var p = custom.CreateJsonPropertyInfo(typeof(int), "Number");

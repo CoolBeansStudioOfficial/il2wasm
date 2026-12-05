@@ -859,6 +859,14 @@ public static class Plan
                 for (int j = i + 1; j < code.Count; j++)
                     if (!code[j].IsTerminator && System.Array.IndexOf(code[j].A, n) >= 0) settle[i] = System.Math.Max(settle[i], settle[j]);
             }
+            // (where each value of the block is made: a value is never released where it is not made yet. The bases of a
+            // span local are every array ever stored into it, wherever it is read, so a read of the local before a store
+            // later in the block keeps that store's array, which does not exist there: a release at that read waited for
+            // its expression to settle and ran after the array was made, freeing it under the code that made it (the
+            // empty-span test of an inlined ReadOnlySpan.ToArray before the `new T[n]` and the CopyTo into it, in a try
+            // in a loop: the array came back null, NetWasm's Cryptography and Text.Json cases))
+            var madeAt = new Dictionary<Node, int>();
+            for (int i = 0; i < code.Count; i++) madeAt[code[i]] = i;
             var afters = new List<Node>[code.Count];
             var befores = new List<Node>[code.Count];
             for (int i = code.Count - 1; i >= 0; i--)
@@ -923,6 +931,7 @@ public static class Plan
                     {
                         // (a keeper taken after a call is a base of the call's result, but not of its own take)
                         if (v == a || Skip(v, n) || !seen.Add(v)) continue;
+                        if (madeAt.TryGetValue(v, out int made) && made > i) continue;
                         if (!live.Contains(v))
                         {
                             if (n.Op == Opc.Ret && !IsRef(a) && KeepCase(v, a)) (kept ??= []).Add(v);

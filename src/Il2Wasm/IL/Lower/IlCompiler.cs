@@ -104,8 +104,8 @@ public sealed partial class IlCompiler
     /// <summary>What is not compiled yet traps where it is reached (each one a warning), instead of failing the build:
     /// to measure how far a program gets (IL2WASM_IL_LENIENT=1).</summary>
     public bool Lenient = Environment.GetEnvironmentVariable("IL2WASM_IL_LENIENT") == "1";
-    /// <summary>IL2WASM_IL_DUMP=name: the IR of the methods whose name contains it, on stderr.</summary>
-    static readonly string? s_dump = Environment.GetEnvironmentVariable("IL2WASM_IL_DUMP") is { Length: > 0 } d ? d : null;
+    /// <summary>IL2WASM_IL_DUMP=name: the IR of the methods whose name contains it, on stderr (several names: a|b).</summary>
+    static readonly string[]? s_dump = Environment.GetEnvironmentVariable("IL2WASM_IL_DUMP") is { Length: > 0 } d ? d.Split('|') : null;
 
     public IlCompiler(IlContext ctx)
     {
@@ -880,7 +880,7 @@ public sealed partial class IlCompiler
             Il2Wasm.IL.Ir.GuardedDevirt.Run(body, Solution); // (a call over a few classes: exact tests and direct calls, the dispatch the last case)
             Il2Wasm.IL.Ir.IfConversion.Run(body); // (a branch around a few number operations is a select; after the plugins read the branches)
             var plan = PlanMethod(m, body, variant);
-            if (s_dump != null && m.ToString().Contains(s_dump)) Console.Error.WriteLine($"== {m}\n{body.Dump()}");
+            if (s_dump != null && s_dump.Any(m.ToString().Contains)) Console.Error.WriteLine($"== {m}\n{body.Dump()}");
             new FunctionLowering(this, body, plan, f).Run();
         }
         catch (Exception e) when (e is NotSupportedException or InvalidProgramException)
