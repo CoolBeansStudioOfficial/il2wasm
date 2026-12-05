@@ -50,6 +50,14 @@ public static unsafe class BoundaryBench
         return c;
     }
 
+    static long Utf8Fast(int n, bool l) { string s = S(l); int c = 0; for (int i = 0; i < n; i++) c += Host.Utf8Fast(s); return c; }
+    static long CharsFast(int n, bool l)
+    {
+        string s = S(l); int c = 0;
+        for (int i = 0; i < n; i++) fixed (char* p = s) c += Host.CharsFast(p, s.Length);
+        return c;
+    }
+
     static byte[] s_bytes = new byte[64];
     static long Span(int n)
     {
@@ -95,6 +103,10 @@ public static unsafe class BoundaryBench
         Run("utf16_decode_100", N, n => Utf16Decode(n, true));
         Run("chars_decode_8", N, n => CharsDecode(n, false));
         Run("chars_decode_100", N, n => CharsDecode(n, true));
+        Run("utf8_fast_8", N, n => Utf8Fast(n, false));
+        Run("utf8_fast_100", N, n => Utf8Fast(n, true));
+        Run("chars_fast_8", N, n => CharsFast(n, false));
+        Run("chars_fast_100", N, n => CharsFast(n, true));
         Run("span_64", N, Span);
         Run("array_64", N, Array);
         Run("export", N, n => (long)(Host.ExportLoop(n) * 0) + n);

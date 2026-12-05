@@ -20,6 +20,13 @@ namespace Il2Wasm.Runtime
             byte* d = (byte*)dst;
             fixed (char* p = s)
             {
+                // (four chars at a time while they are ASCII, then one at a time up to the first that is not)
+                for (; i + 4 <= n; i += 4)
+                {
+                    ulong v = *(ulong*)(p + i);
+                    if ((v & 0xFF80FF80FF80FF80UL) != 0) break;
+                    *(uint*)(d + i) = (uint)(v & 0xFF) | (uint)((v >> 8) & 0xFF00) | (uint)((v >> 16) & 0xFF0000) | (uint)((v >> 24) & 0xFF000000);
+                }
                 for (; i < n; i++)
                 {
                     char c = p[i];

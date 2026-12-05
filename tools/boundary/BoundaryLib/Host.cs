@@ -18,6 +18,8 @@ public static unsafe class Host
     [DllImport("boundary", EntryPoint = "utf8z_decode"), WasmImportLinkage] public static extern int Utf8Decode([MarshalAs(UnmanagedType.LPUTF8Str)] string s);
     [DllImport("boundary", EntryPoint = "utf16z_decode"), WasmImportLinkage] public static extern int Utf16Decode([MarshalAs(UnmanagedType.LPWStr)] string s);
     [DllImport("boundary", EntryPoint = "utf16_decode"), WasmImportLinkage] public static extern int CharsDecode(char* p, int length);
+    [DllImport("boundary", EntryPoint = "utf8z_fast"), WasmImportLinkage] public static extern int Utf8Fast([MarshalAs(UnmanagedType.LPUTF8Str)] string s);
+    [DllImport("boundary", EntryPoint = "utf16_fast"), WasmImportLinkage] public static extern int CharsFast(char* p, int length);
 
     // (3) a span or an array as a pointer and a length
     [DllImport("boundary", EntryPoint = "bytes"), WasmImportLinkage] public static extern int Bytes(byte* p, int length);

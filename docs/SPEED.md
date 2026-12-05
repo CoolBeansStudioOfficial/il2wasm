@@ -110,6 +110,75 @@ engine's flags (a browser gives none), so the output has to fit them.
   class, its freed-block list then its bump pointer, a ring of pages with freed blocks) was left as it is.
 - Not built: the Dictionary probe loop's lazy comparer read (FindValue is cache-miss bound).
 
+## The boundary: calls between the module and its JavaScript host
+
+SPEC 8: a boundary call should cost a few nanoseconds. A web framework's Web API is `[WasmImportLinkage]` P/Invokes
+(docs/PACKAGES.md, "Host imports from a package"), so this cost is its speed. `node tools/boundary.mjs [--runs N]
+[--no-aot]` measures it: tools/boundary is one program (Bench.cs) on a package of host imports (BoundaryLib, with
+its JavaScript, boundary.imports.mjs), built by il2wasm and by NativeAOT-LLVM (browser-wasm, Emscripten 3.1.56), both
+run in Node 24 with the same JavaScript (naot/run.cjs gives it to the Emscripten instance). ns per operation, best of
+five repetitions of 2 million calls (500,000 for the handles), best of 3 runs, one 4-core Linux container,
+2026-12-05. "Before" is the compiler at 912b329, before the changes below.
+
+| Case | NativeAOT | il2wasm before | il2wasm now |
+|---|---|---|---|
+| empty loop, per iteration | 0.30 | 0.46 | 0.45 |
+| import `void()` | 4.2 | 3.5 | 3.5 |
+| import `int(int, int)` | 4.7 | 4.2 | 4.1 |
+| import `double(double, double)` | 12.4 | 10.6 | 10.8 |
+| import `int(int, double, int, double)` | 12.6 | 10.7 | 11.0 |
+| string, `LPUTF8Str`, 8 chars (host takes the pointer) | 20.2 | 33.0 | 9.2 |
+| string, `LPUTF8Str`, 100 chars | 58.7 | 56.8 | 35.0 |
+| string, `LPWStr`, 8 chars | 5.0 | 18.4 | 4.3 |
+| string, `LPWStr`, 100 chars | 5.0 | 26.7 | 4.2 |
+| `char*` and length from `fixed`, decoded by the host, 8 / 100 chars (fast glue) | 52 / 222 | 36 / 203 | 37 / 206 |
+| `LPUTF8Str` decoded by the host, 8 / 100 chars (fast glue) | 67 / 292 | 70 / 294 | 46 / 253 |
+| span (`fixed` byte*) and length, 64 bytes | 5.0 | 4.5 | 4.5 |
+| `byte[]` and length | 5.1 | 4.4 | 4.4 |
+| export `int(int, double)` called by the host | 4.9 | 2.6 | 2.6 |
+| handle wrapper: new, `Dispose` (frees the host handle, `GC.SuppressFinalize`) | 33.6 | 33.8 | 17.3 |
+| handle wrapper: new, dropped, finalizer frees the host handle | 58.4 (collection included) | 39.8 | 22.0 |
+
+What each crossing is:
+
+- **Numbers.** The stub of a blittable P/Invoke is the import call alone, and V8's wasm-to-JS wrapper is the cost
+  (about 3.5 ns). A double costs 6 to 7 ns more than an int on both sides: V8 boxes an f64 argument as a heap number
+  for JavaScript. A Web API binding that can take an int should.
+- **Exports.** An `[UnmanagedCallersOnly]` export is the method in a `try_table` (an escaping exception is reported,
+  Exports.cs), no frame to enter or leave: 2.6 ns from JavaScript, against NativeAOT's 4.9 (its reverse P/Invoke
+  transition).
+- **Strings.** `LPWStr` (and `CharSet.Unicode`) is passed pinned: the string's own chars, which end in a 0 char, as
+  the CLR passes an `[In]` LPWStr. Before, it was copied by Marshal.StringToCoTaskMemUni and freed after the call.
+  `LPUTF8Str` (and `LPStr`) of up to 256 chars is converted into a buffer on the module's stack
+  (Boundary/PInvokeStrings.cs: ASCII four chars at a time, the rest by Encoding.UTF8, the bytes
+  StringToCoTaskMemUTF8 writes), as the CLR's stubs use a stack buffer; a longer string still goes through a
+  CoTaskMem block. PInvokeProbe checks the bytes against .NET (null, empty, surrogates, lone surrogates, 255 to 300
+  chars).
+- **Decoding on the host side is the real cost of a string**, not the crossing: a TextDecoder call costs about
+  100 ns in Node whatever the length, `String.fromCharCode.apply` over a fresh view 90 ns, a typed array's `slice` of
+  the module's SharedArrayBuffer makes a new SharedArrayBuffer (microseconds). The "fast glue" cases are what a
+  framework's glue should do: views made again only when the memory grows, a short string (64 chars or fewer) decoded
+  eight chars to a `String.fromCharCode` call (8 chars: 15 ns), a long one by a TextDecoder over a view. In a browser
+  a TextDecoder refuses a view of a SharedArrayBuffer, so a long string there needs a copy into a reused
+  non-shared buffer. The best a framework can do is pass `char*` and length (no conversion at all, no scan for the
+  end) and decode UTF-16 in the glue.
+- **Spans and arrays** are their address (`fixed`, or the array's data) and cost what an int does.
+- **Finalizers and Dispose.** `GC.SuppressFinalize` was a mark in ObjectMarks' hash table (by address, under the
+  runtime lock), looked up again at the object's destruction; it is now the finalized bit of the object's header
+  (Rt.SetFinalized), as CoreCLR's SuppressFinalize sets BIT_SBLK_FINALIZER_RUN, and ReRegisterForFinalize clears it
+  (r61_suppress_finalize). A program that uses no weak handle now has no marks at all, so its destroy path does not
+  call ObjectMarks. An inline finalizer runs as the finalizer thread (FinalizerThread.Enter/Leave, rt.fin_swap
+  exchanging the thread statics of the program and the libraries); the exchange is written out as loads and stores
+  for a block of up to 128 bytes (Finalizers.cs, SwapUnroll) instead of a call of the rt.swap_bytes loop per block.
+  In the benchmark the program's thread statics are 5 blocks of 4 to 8 bytes; the finalizer's whole cost with the
+  thread switch is now about 5 ns over Dispose's.
+
+Not done, and worth doing next: skipping the thread-statics exchange for a finalizer that provably touches none
+(it needs a call graph over the finalizer's callees that also accounts for imports that can call back into
+exports); a string result (`PtrToStringUTF8`) still copies, as .NET does; `[In]` UTF-8 strings over 256 chars still
+use the heap; and the framework's own bindings should prefer ints, `char*` with a length, and handles that are
+disposed rather than finalized.
+
 ## Compile speed: the monotone worklist (shelved behind `IL2WASM_IL_WORKLIST=1`)
 
 The idea, from NativeAOT's dependency graph: reach the program once to a fixed point of facts that only descend from

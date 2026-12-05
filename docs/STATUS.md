@@ -94,6 +94,7 @@ Other checks. The header of each tool says how to run it.
 |---|---|
 | `tools/netwasm-suite.mjs` | NetWasm's 470 test cases under .NET (the oracle) and il2wasm. The oracle's .NET runs need `--oracle-here`, because some cases call Debugger.Launch. Run them on a spare machine or through the `netwasm-oracle` workflow, then `merge-oracle`. |
 | `tools/bench.mjs`, `tools/frames.mjs`, `tools/frames-threads.mjs` | Speed, memory and size against NativeAOT-LLVM's WebAssembly build, in the same engine. Compare against the wasm build, never the native exe. |
+| `tools/boundary.mjs` | The cost of crossing between the module and its JavaScript host (imports, strings, spans, exports, handles freed by Dispose and finalizers) against NativeAOT-LLVM, ns per operation (docs/SPEED.md, the boundary). |
 | `tools/selfhost-il.mjs` | The self-hosted compiler's output against the .NET build's, byte for byte (docs/SELFHOST-IL.md has the recipe). |
 | `tools/packages.mjs`, `tools/host-imports-check.mjs` | NuGet packages, native libraries and package host imports (tests/Packages). |
 | `tools/determinism.sh` | The module hashes. Run it twice on each machine and compare. |
