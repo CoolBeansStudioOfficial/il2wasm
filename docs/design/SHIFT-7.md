@@ -147,9 +147,9 @@ A project becomes an il2wasm project through one package reference. No workload,
   `{ "sdk": { "version": "11.0.100-rc.1", "rollForward": "latestMajor", "allowPrerelease": true } }`. Templates
   write no `global.json`, so a user's project builds with any SDK ≥ 11. A .NET 10 SDK user gets
   `NETSDK1045 (net11.0)`, a clear message. Multi-targeting the compiler to net10.0 is a later decision (risk R5).
-- **Where packages go:** nuget.org needs an API key and the owner's decision (QUESTION 1 in 7). Until then
-  `release.yml` attaches the nupkgs to a GitHub Release on a `v*` tag, and the docs give
-  `dotnet new install <path>` plus a `nuget.config` with a local source.
+- **Where packages go:** nuget.org, as `Il2Wasm`, `Il2Wasm.Framework` and `Il2Wasm.Templates` (the owner's DECISION,
+  through `release.yml`; 2.8). Until the owner's key exists, `release.yml` attaches the nupkgs to a GitHub Release, and
+  the docs also give `dotnet new install <path>` with a `nuget.config` naming a local source.
 
 ### 2.2 The loader: `il2wasm.mjs` (piece B)
 
@@ -402,9 +402,12 @@ grown. The repository's samples keep importing it by path, and then it uses the 
   - macOS IL suites are not added. The product check shows the compiler runs there, and the cross-OS determinism job
     (work/linux-ci) gains macOS through the integrator, who owns ci.yml.
 - **`release.yml`:** only on a `v*` tag. It packs, runs the product check, and attaches the nupkgs to a GitHub Release.
-  The publish step is one job, `publish`, whose target is a matrix value (`github-release` today). Switching to
-  nuget.org adds `nuget` with `dotnet nuget push --api-key ${{ secrets.NUGET_API_KEY }}`; nothing else changes
-  (QUESTION 1).
+  Then it pushes to nuget.org with `dotnet nuget push --api-key ${{ secrets.NUGET_API_KEY }}` (the owner's DECISION,
+  coord/shift-7/20261205-222955-lead.md):
+  - when the secret is unset, the push step is skipped with a clear message, and the GitHub Release stays the
+    fallback;
+  - the owner makes the key and the secret and applies for the prefix reservation. No session handles the key;
+  - releases happen only from a `v*` tag the owner pushes. No session pushes a release tag.
 - **User docs** in `docs/user/`:
   - `getting-started.md` (fresh machine to page, every command verified by product-check);
   - `interop.md` (exports, imports, `.imports.mjs`, web bindings, `.d.ts`);
@@ -500,9 +503,8 @@ file. "New" means the file does not exist yet.
 
 ## 7. Questions out
 
-1. **lead/owner:** publish to nuget.org under the IDs `Il2Wasm`, `Il2Wasm.Framework` and `Il2Wasm.Templates` (reserve
-   the `Il2Wasm` prefix), with a `NUGET_API_KEY` repository secret? Open: it is with the owner. Until then, GitHub
-   Releases.
+1. **lead/owner:** publishing to nuget.org. Approved by the owner: the `Il2Wasm` prefix, a `NUGET_API_KEY` secret the
+   owner makes, releases only from the owner's tags.
 2. **design-lead-1:** a cache shipped read-only. Answered yes, with conditions (2.4).
 3. **design-lead-5:** one call in `Lower/DebugInfo.cs`. Answered: piece D adds the call itself. Shift 5's change is
    done (work/shift-5 baba772); D rebases on it when it lands.
