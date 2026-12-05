@@ -726,8 +726,17 @@ public static class Plan
                         // not in it, and a release of it here would release a value never made, BigInteger's span ctor.
                         // Nor what a later whole store replaced: in a loop that makes a span over a new array each pass,
                         // `var s = a.AsSpan(); ... s.CopyTo(new byte[n])`, the array a pass made is not in the next pass's
-                        // span, and keeping it there made it live round the loop, past its own definition)
-                        if (n.Op is Opc.LocA or Opc.VarLd) { if (varBases.TryGetValue((int)n.I, out var vb)) l = vb.Where(e => WriteReaches(e.Write, n, (int)n.I)).Select(e => e.Base).Distinct().OrderBy(x => x.Id).ToList(); }
+                        // span, and keeping it there made it live round the loop, past its own definition. Nor a base
+                        // whose definition cannot reach the read: a value made later in the read's own block is there
+                        // only around a loop; a span argument's length read before ArrayPool.Rent, the rented array later
+                        // copied into through the span's address, given the array as a base put the array's last use
+                        // before its definition and freed it at once: Stream.Write(ReadOnlySpan))
+                        if (n.Op is Opc.LocA or Opc.VarLd)
+                        {
+                            if (varBases.TryGetValue((int)n.I, out var vb))
+                                l = vb.Where(e => WriteReaches(e.Write, n, (int)n.I) && (e.Base.Block == null || WriteReaches(e.Base, n, -1)))
+                                    .Select(e => e.Base).Distinct().OrderBy(x => x.Id).ToList();
+                        }
                         else if (Ownership.Derives(n) && !IsInserted(n))
                             foreach (var a in n.A)
                             {
@@ -746,7 +755,8 @@ public static class Plan
 
         // whether what a write put in a variable slot can still be there at a read of it: a path from the write to the
         // read (control flow, a finally's end to its leave targets, a try's blocks to its handlers) with no whole store
-        // of the slot (VarSt) on it. A block that stores the slot ends the path there, but its handlers still see the
+        // of the slot (VarSt) on it (slot -1: no store cuts the path, whether a node's value can reach the read at all; a
+        // phi reaches every read of its block). A block that stores the slot ends the path there, but its handlers still see the
         // value (an exception before the store)
         Dictionary<(Node, int), HashSet<Block>>? _writeReach;
         Dictionary<Block, List<Block>>? _flowSuccs;
