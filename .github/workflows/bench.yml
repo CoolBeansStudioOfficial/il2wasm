@@ -1,7 +1,10 @@
 # Speed, size, peak memory and frame times against NativeAOT-LLVM's WebAssembly (SPEC sections 1, 7.6 and 10).
 # Both sides are built and run on the same runner in the same Node, so the comparison is relative: a GitHub runner's
 # absolute times differ from the desk's, the ratios are what to read. Each job uploads its JSON and puts the table in
-# the step summary. Runs on every push to main; dispatch it on a work/** branch to measure a change.
+# the step summary. Runs on every push to main; dispatch it on a work/** branch to measure a change:
+#   gh workflow run bench.yml --ref work/<task> [-f tools='["bench","frames"]'] [-f env="IL2WASM_NO_X=1"]
+# (env: the compiler's switches for il2wasm's side, to measure a change against its own off switch on one commit; runs
+# with different env on one branch do not cancel each other)
 name: bench
 
 on:
@@ -13,9 +16,15 @@ on:
       runs:
         description: runs per side (each the best of five in-process repetitions)
         default: '5'
+      tools:
+        description: JSON list of the tools to run
+        default: '["bench","frames","frames-threads"]'
+      env:
+        description: extra environment for the il2wasm build, space-separated KEY=VALUE
+        default: ''
 
 concurrency:
-  group: bench-${{ github.ref }}
+  group: bench-${{ github.ref }}-${{ inputs.env }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -23,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tool: [bench, frames, frames-threads]
+        tool: ${{ fromJSON(inputs.tools || '["bench","frames","frames-threads"]') }}
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -48,7 +57,10 @@ jobs:
           ./emsdk.bat activate 3.1.56
       - name: Run ${{ matrix.tool }}
         shell: bash
+        env:
+          EXTRA: ${{ inputs.env }}
         run: |
+          for kv in $EXTRA; do export "$kv"; done
           export EMSDK="$(cygpath -m "$RUNNER_TEMP/emsdk")"
           RUNS="${{ github.event.inputs.runs || '5' }}"
           case "${{ matrix.tool }}" in
@@ -59,7 +71,7 @@ jobs:
           set +e
           node tools/${{ matrix.tool }}.mjs "${ARGS[@]}" --json "$RUNNER_TEMP/${{ matrix.tool }}.json" 2>&1 | tee "$RUNNER_TEMP/${{ matrix.tool }}.txt"
           code=${PIPESTATUS[0]}
-          { echo "### ${{ matrix.tool }} (exit $code)"; echo '```'; cat "$RUNNER_TEMP/${{ matrix.tool }}.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### ${{ matrix.tool }} (exit $code) ${EXTRA}"; echo '```'; cat "$RUNNER_TEMP/${{ matrix.tool }}.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $code
       - uses: actions/upload-artifact@v4
         if: always()
