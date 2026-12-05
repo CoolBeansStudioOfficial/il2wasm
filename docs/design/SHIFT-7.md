@@ -121,10 +121,20 @@ A project becomes an il2wasm project through one package reference. No workload,
   - `host/`: the loader, the dev server and the publish tool (pieces B and C);
   - `analyzers/`: none yet. The IDE analyzers are a later item.
 - **`Il2Wasm.Framework`**: the prebuilt framework (27 MB raw; about 9 MB as a nupkg, to be measured). It is versioned
-  exactly with `Il2Wasm`, because the Upstream boundary is ABI. `Il2Wasm.props` adds
-  `<PackageDownload Include="Il2Wasm.Framework" Version="[$(Il2WasmVersion)]" />`. That is how the SDK restores
-  runtime packs: nothing is added to the compile references, and restore puts it in the NuGet cache once per machine.
-  The targets set `Il2WasmFramework=$(NuGetPackageRoot)il2wasm.framework/$(Il2WasmVersion)/framework/`.
+  exactly with `Il2Wasm`, because the Upstream boundary is ABI.
+  - **How it arrives:** `Il2Wasm` depends on it as an ordinary package dependency with an exact version
+    (`[$(Il2WasmVersion)]`). Its only content is `framework/`, which is not a NuGet asset folder, so restore puts it in
+    the NuGet cache once per machine and nothing reaches the compile references or the output.
+  - **Measured by the design lead's spike** (two nupkgs, a local feed, a clean `NUGET_PACKAGES`): the dependency route
+    works, and the targets find
+    `$([MSBuild]::EnsureTrailingSlash('$(NuGetPackageRoot)'))il2wasm.framework/$(Il2WasmVersion)/framework/`.
+  - `NuGetPackageRoot` has no trailing slash when `NUGET_PACKAGES` is set, so the slash must be ensured.
+  - **`PackageDownload` does not work here:** an item in the package's own `build/*.props` is never restored, even on
+    a second restore, because NuGet evaluates restore with package imports excluded. It would work only written into
+    the user's project file, which is not acceptable.
+  - **Test hygiene:** reused MSBuild nodes cache an imported targets file by path. pack-check therefore runs
+    `dotnet build-server shutdown` (or `-nodeReuse:false`) between packs of the same version, or stale targets
+    produce false failures (seen in the spike).
 - **Framework stamp:** the pack step writes `framework/il2wasm.framework.json` as
   `{ "version", "abi", "upstream": <sha256 of the Upstream manifests> }`. The compiler compares it with its own and
   fails with **IL2W1007** ("framework <v> does not match compiler <v>") instead of miscompiling. A directory without a
