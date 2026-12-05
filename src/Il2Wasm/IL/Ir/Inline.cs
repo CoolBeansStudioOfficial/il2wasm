@@ -323,7 +323,7 @@ public static class Inline
             else if (call.A[i].Kind != args[i].Kind) return false;
         }
         bool refThis = args.Length > 0 && !p.Body.Method.Signature.IsStatic && args[0].Kind == VK.Ref;
-        if (refThis && call.Ovf && !knownNonNull && !p.FirstEffectDerefsThis && !s_nullBreak) return false;
+        if (refThis && call.Ovf && !knownNonNull && !p.FirstEffectDerefsThis && !s_nullBreak && (s_noNullSplit || NullThrower(p.Body.Method) == null)) return false;
         if (p.Hidden && !s_noHidden) return true;
         // (with inline frames (Node.Inl) a trace taken inside the inlined body shows the callee's frame where the call
         // was, as a call would; without them, a callee that may throw is not inlined)
@@ -333,6 +333,33 @@ public static class Inline
         if (p.DerefsThis && !(knownNonNull || call.Ovf) && !s_traceBreak) return false;
         return true;
     }
+
+    /// <summary>IL2WASM_NO_NULL_SPLIT=1: a callvirt whose receiver may be null and whose callee does not first read `this` is not inlined, as
+    /// before.</summary>
+    static readonly bool s_noNullSplit = Environment.GetEnvironmentVariable("IL2WASM_NO_NULL_SPLIT") == "1";
+
+    /// <summary>The runtime's throw of a NullReferenceException (Il2Wasm.Runtime.ThrowHelpers.NullReference, what lowering's own null
+    /// checks call), or null.</summary>
+    static MethodDesc? NullThrower(MethodDesc any)
+    {
+        if (s_nullThrower is { } known && known.Context == any.Context) return known;
+        MethodDesc? m = null;
+        try { m = (any.Context.SystemModule.GetType("Il2Wasm.Runtime"u8, "ThrowHelpers"u8, throwIfNotFound: false) as MetadataType)?.GetMethod("NullReference"u8, null); }
+        catch (TypeSystemException) { }
+        if (m == null || !m.Signature.IsStatic || m.Signature.Length != 0 || !m.Signature.ReturnType.IsVoid) return null;
+        return s_nullThrower = m;
+    }
+    static MethodDesc? s_nullThrower;
+
+    /// <summary>Sites inlined behind an explicit null test of the receiver.</summary>
+    public static int NullSplits;
+
+    /// <summary>A callvirt inlined where its receiver may be null and the callee's first effect is not a read of `this`: .NET throws at the
+    /// call, before the callee runs, so the call's block tests the receiver and throws there (a direct call of the runtime's throw, then
+    /// unreachable: no return into the caller's loop), as NativeAOT's inliner leaves an explicit null check.</summary>
+    static bool NeedsNullSplit(Node call, Proto p) =>
+        !s_nullBreak && call.Ovf && call.A.Length > 0 && call.A[0].Kind == VK.Ref && !p.Body.Method.Signature.IsStatic && p.Body.Args.Length > 0 && p.Body.Args[0].Kind == VK.Ref
+        && !IsKnownNonNull(call.A[0]) && !call.NonNullThis && !p.FirstEffectDerefsThis;
 
     /// <summary>Ownership.IsAddressOf's methods: an int result that keeps its object as an address does.</summary>
     static bool IsAddressOf(MethodDesc m) => m.OwningType is MetadataType t && t.GetName() == "Rt" && t.GetNamespace() == "Il2Wasm.Runtime"
@@ -648,8 +675,25 @@ public static class Inline
             }
         // the call's block branches into the callee's entry
         var entry = cb.Blocks[0];
-        blk.Code.Add(new Node { Op = Opc.Br, Kind = VK.Void, Block = blk, Id = body.NextId(), ILOffset = call.ILOffset, Inl = call.Inl });
-        blk.Succs.Add(entry); entry.Preds.Add(blk);
+        if (NeedsNullSplit(call, p) && NullThrower(p.Body.Method) is { } thrower)
+        {
+            // (a receiver that may be null: tested here, the throw in a block of its own, as the call itself would have thrown)
+            Node New(Opc op, VK k, StackType stk, Block at, params Node[] a) => new Node { Op = op, Kind = k, SType = stk, A = a, Block = at, Id = body.NextId(), ILOffset = call.ILOffset, Inl = call.Inl };
+            var lnull = New(Opc.LdNull, VK.Ref, StackType.ObjRef, blk);
+            var ne = New(Opc.Cmp, VK.I32, StackType.Int32, blk, call.A[0], lnull); ne.Sub = (byte)CmpOp.Ne;
+            blk.Code.AddRange([lnull, ne, New(Opc.BrIf, VK.Void, StackType.None, blk, ne)]);
+            var nb = NewBlock(body, region);
+            var th = New(Opc.Call, VK.Void, StackType.None, nb); th.X = thrower; th.Sub = (byte)CallKind.Direct;
+            nb.Code.AddRange([th, New(Opc.Unreachable, VK.Void, StackType.None, nb)]);
+            blk.Succs.Add(entry); entry.Preds.Add(blk);
+            blk.Succs.Add(nb); nb.Preds.Add(blk);
+            System.Threading.Interlocked.Increment(ref NullSplits);
+        }
+        else
+        {
+            blk.Code.Add(new Node { Op = Opc.Br, Kind = VK.Void, Block = blk, Id = body.NextId(), ILOffset = call.ILOffset, Inl = call.Inl });
+            blk.Succs.Add(entry); entry.Preds.Add(blk);
+        }
         touched.Add(blk);
         foreach (var (rb, _) in rets) touched.Add(rb);
         // the result: the one returned value, or a phi of them
