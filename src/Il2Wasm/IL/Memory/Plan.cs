@@ -859,12 +859,13 @@ public static class Plan
                 for (int j = i + 1; j < code.Count; j++)
                     if (!code[j].IsTerminator && System.Array.IndexOf(code[j].A, n) >= 0) settle[i] = System.Math.Max(settle[i], settle[j]);
             }
-            // (where each value of the block is made: a value is never released where it is not made yet. The bases of a
-            // span local are every array ever stored into it, wherever it is read, so a read of the local before a store
-            // later in the block keeps that store's array, which does not exist there: a release at that read waited for
-            // its expression to settle and ran after the array was made, freeing it under the code that made it (the
-            // empty-span test of an inlined ReadOnlySpan.ToArray before the `new T[n]` and the CopyTo into it, in a try
-            // in a loop: the array came back null, NetWasm's Cryptography and Text.Json cases))
+            // (where each value of the block is made: a release never waits past the making of the value it releases. The
+            // bases of a span local are every array ever stored into it, wherever it is read, so a read of the local before
+            // a store later in the block keeps that store's array: released there, it is the array of the loop's round
+            // before (or nothing yet). Waiting for the read's expression to settle took the release past the `new`, and
+            // it freed the new array under the code that made it (the empty-span test of an inlined ReadOnlySpan.ToArray
+            // before the `new T[n]` and the CopyTo into it, in a try in a loop: the array came back null, NetWasm's
+            // Cryptography and Text.Json cases))
             var madeAt = new Dictionary<Node, int>();
             for (int i = 0; i < code.Count; i++) madeAt[code[i]] = i;
             var afters = new List<Node>[code.Count];
@@ -931,7 +932,6 @@ public static class Plan
                     {
                         // (a keeper taken after a call is a base of the call's result, but not of its own take)
                         if (v == a || Skip(v, n) || !seen.Add(v)) continue;
-                        if (madeAt.TryGetValue(v, out int made) && made > i) continue;
                         if (!live.Contains(v))
                         {
                             if (n.Op == Opc.Ret && !IsRef(a) && KeepCase(v, a)) (kept ??= []).Add(v);
@@ -949,10 +949,17 @@ public static class Plan
             for (int i = 0; i < code.Count; i++)
             {
                 if (settle[i] == i) continue;
-                // (the node's own value, unused, goes at once; its operands' wait)
+                // (the node's own value, unused, goes at once; its operands' wait, but not past the making of what they release)
                 var n = code[i];
-                (waiting[settle[i]] ??= []).AddRange(afters[i].Where(r => r.A[0] != n));
-                afters[i] = afters[i].Where(r => r.A[0] == n).ToList();
+                var stay = new List<Node>();
+                foreach (var r in afters[i])
+                {
+                    int at = settle[i];
+                    if (r.A[0] != n && madeAt.TryGetValue(r.A[0], out int made) && made > i) at = System.Math.Min(at, made - 1);
+                    if (r.A[0] == n || at <= i) stay.Add(r);
+                    else (waiting[at] ??= []).Add(r);
+                }
+                afters[i] = stay;
             }
             var inOrder = new List<Node>(code.Count * 2);
             for (int i = 0; i < code.Count; i++)
