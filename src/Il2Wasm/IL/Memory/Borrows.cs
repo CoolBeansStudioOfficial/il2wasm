@@ -73,6 +73,8 @@ public static class Borrows
     internal static readonly bool NoProvenance = Env("IL2WASM_NO_PROVENANCE");
     /// <summary>IL2WASM_NO_STRICT_BORROWS=1: a reference read out of a field of a struct a ref argument names is counted, as before.</summary>
     internal static readonly bool NoStrictBorrows = Env("IL2WASM_NO_STRICT_BORROWS");
+    /// <summary>IL2WASM_NO_STRICT_VARS=1: a reference read out of a variable whose address is taken is counted, as before.</summary>
+    internal static readonly bool NoStrictVars = Env("IL2WASM_NO_STRICT_VARS");
     /// <summary>IL2WASM_NO_RAW_BLOCK_EFFECTS=1: a byte block move (SpanHelpers.Memmove, memset) is Wild again, whatever it writes over.</summary>
     internal static readonly bool NoRawBlock = Env("IL2WASM_NO_RAW_BLOCK_EFFECTS");
     internal static readonly bool NoReturnMods = Env("IL2WASM_NO_RETURN_MODS");
@@ -379,7 +381,16 @@ sealed class Analyzer
             case Opc.VarLd:
             {
                 int slot = (int)n.I;
-                if (Borrows.NoVar || _addressTakenVars.Contains(slot) || _filterWrittenVars.Contains(slot)) return RootOf(n);
+                if (Borrows.NoVar || _filterWrittenVars.Contains(slot)) return RootOf(n);
+                if (_addressTakenVars.Contains(slot))
+                {
+                    // (a variable whose address is taken, `out var p` of TryGetValue: anything given the address may write it,
+                    // so the load holds only over a pure stretch, as a strict borrow does; the variable keeps its count)
+                    if (Borrows.NoStrictBorrows || Borrows.NoStrictVars || _ctx.Threaded) return RootOf(n);
+                    var vg = NewGroup(n, new BorrowPath(RootKind.Var, slot), [], null);
+                    vg.Strict = true; vg.StrictKey = MemKey.Var(slot);
+                    return Member(vg);
+                }
                 return Member(NewGroup(n, new BorrowPath(RootKind.Var, slot), [MemKey.Var(slot)], null));
             }
             case Opc.LdFld when n.X is FieldDesc sf2 && !sf2.IsStatic && n.A.Length > 0 && n.A[0].Op == Opc.LocA && !Borrows.NoStructField && !Borrows.NoField && !Borrows.NoVar:
