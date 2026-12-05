@@ -93,6 +93,25 @@ engine's flags (a browser gives none), so the output has to fit them.
   addresses (Rt.AddressOf), callees of Il2Wasm.Runtime.* or System.Array that may throw, and, by default, anything into
   a type initializer (`IL2WASM_INLINE_CCTOR=1` restores).
 
+## The frames churn and strings medians, measured by phase (2026-12-05)
+
+Each scene was split into phases, each a method of its own timed with Stopwatch, built by both compilers and run
+interleaved on one machine.
+- **churn** (1.46x median): the birth (6 us) and the RemoveRange (0.4 to 1 us) match NativeAOT. All of the gap is the
+  update loop, 100 us against 70. That loop is not limited by memory: a build whose small frees leak, so every particle
+  sits in birth order, runs it in the same 100 us. V8's code for it is already tight, and taking its slow-path calls
+  out of the loop (ColdExits with V8-inlined leaf calls allowed) gains 3% on the loop but makes the tree scene slower.
+  Hoisting the list and `Count` by hand gains nothing. **NativeAOT with the same two count updates written by hand**
+  (`p.Rc++` and the old element's `--Rc` on `s_particles[w++] = p`) runs that loop in 117 us, slower than il2wasm. So
+  the churn median is the cost of counting that store. Only a compile-time proof that the store moves the reference
+  would remove it.
+- **strings** (1.17x): ToString, Split, the dictionary and ToUpperInvariant are faster than NativeAOT's. The gap is the
+  interpolation, 7 us against 3.8 (40 lines a frame), and `string.Join`, 0.9 against 0.3. In the interpolation,
+  SharedArrayPool's rent and return asked the run time for each struct-element store (Rt.SlotOwner: fixed by
+  StoreKinds.InPlainElement). What is left there: the rent's `x = slot; slot = null` takes a retain and a release, which
+  would cancel if a load followed by a clear of the same slot were planned as a move (Stack.Pop and Queue.Dequeue do
+  the same), plus an extra retain and release around `Unsafe.As`.
+
 ## Tree and allocation, measured and left alone
 
 - The final plan of the bench's tree has no count work to remove: Build per node is one allocation, the counter, three
