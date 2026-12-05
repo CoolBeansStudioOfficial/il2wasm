@@ -90,7 +90,7 @@ the released SDK, which today's `global.json` accepts. F2 hits contributors and 
 The user-facing shape, mirroring .NET's own `wasmbrowser` and wasm-pack:
 
 ```
-dotnet new install Il2Wasm.Templates
+dotnet new install IL2Wasm.Templates
 dotnet new il2wasm-browser -o MyApp && cd MyApp
 dotnet run          # builds, compiles to wasm, serves http://localhost:5280, reloads on rebuild
 dotnet watch        # rebuild + reload on every save
@@ -107,22 +107,22 @@ A project becomes an il2wasm project through one package reference. No workload,
     <Il2WasmTarget>browser</Il2WasmTarget>     <!-- browser | node | wasi | npm -->
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Il2Wasm" Version="0.1.0-preview.1" />
+    <PackageReference Include="IL2Wasm" Version="0.1.0-preview.1" />
   </ItemGroup>
 </Project>
 ```
 
 ### 2.1 Distribution (piece A)
 
-- **`Il2Wasm`**, the NuGet package. It holds:
+- **`IL2Wasm`**, the NuGet package. It holds:
   - `tools/net11.0/any/`: the compiler, framework-dependent. It runs on the SDK's own .NET 11 runtime, and
     `RollForward=Major` lets it run on a later one;
   - `build/Il2Wasm.props` and `build/Il2Wasm.targets` (2.6);
   - `host/`: the loader, the dev server and the publish tool (pieces B and C);
   - `analyzers/`: none yet. The IDE analyzers are a later item.
-- **`Il2Wasm.Framework`**: the prebuilt framework (27 MB raw; about 9 MB as a nupkg, to be measured). It is versioned
-  exactly with `Il2Wasm`, because the Upstream boundary is ABI.
-  - **How it arrives:** `Il2Wasm` depends on it as an ordinary package dependency with an exact version
+- **`IL2Wasm.Framework`**: the prebuilt framework (27 MB raw; about 9 MB as a nupkg, to be measured). It is versioned
+  exactly with `IL2Wasm`, because the Upstream boundary is ABI.
+  - **How it arrives:** `IL2Wasm` depends on it as an ordinary package dependency with an exact version
     (`[$(Il2WasmVersion)]`). Its only content is `framework/`, which is not a NuGet asset folder, so restore puts it in
     the NuGet cache once per machine and nothing reaches the compile references or the output.
   - **Measured by the design lead's spike** (two nupkgs, a local feed, a clean `NUGET_PACKAGES`): the dependency route
@@ -142,7 +142,7 @@ A project becomes an il2wasm project through one package reference. No workload,
 - **Built once, in CI, on Linux.** work/linux-ci makes the framework the same bytes on Linux and Windows.
   `tools/pack.mjs` runs `dotnet pack` over the package projects and lays out the framework from `artifacts/framework`.
   `tools/build-corelib.mjs` is shift 1's file and is not edited.
-- **`Il2Wasm.Templates`**, a template pack with:
+- **`IL2Wasm.Templates`**, a template pack with:
   - `il2wasm-browser`: `wwwroot/index.html`; `Program.cs` whose `Main` writes to `Console`, which goes to the devtools
     console and to a `<pre>` on the page; one export `[UnmanagedCallersOnly(EntryPoint="add")]` called from the page
     script; one import from `wwwroot/app.imports.mjs` through `[WasmImportLinkage]`; `.vscode/launch.json` for
@@ -157,7 +157,11 @@ A project becomes an il2wasm project through one package reference. No workload,
   `{ "sdk": { "version": "11.0.100-rc.1", "rollForward": "latestMajor", "allowPrerelease": true } }`. Templates
   write no `global.json`, so a user's project builds with any SDK ≥ 11. A .NET 10 SDK user gets
   `NETSDK1045 (net11.0)`, a clear message. Multi-targeting the compiler to net10.0 is a later decision (risk R5).
-- **Where packages go:** nuget.org, as `Il2Wasm`, `Il2Wasm.Framework` and `Il2Wasm.Templates` (the owner's DECISION,
+- **Package ids** use the casing `IL2Wasm` (the owner's DECISION, coord/shift-7/20261205-224456-lead.md: .NET's rule for
+  two-letter acronyms; the first upload's casing is what users see). Namespaces, assembly names, project folders
+  (`src/Il2Wasm.Sdk/`) and the repository keep `Il2Wasm`. The NuGet cache path is lowercase either way
+  (`il2wasm.framework/<v>/`).
+- **Where packages go:** nuget.org, as `IL2Wasm`, `IL2Wasm.Framework` and `IL2Wasm.Templates` (the owner's DECISION,
   through `release.yml` with Trusted Publishing; 2.8). Until the owner's nuget.org policy exists, `release.yml` attaches the nupkgs to a GitHub Release, and
   the docs also give `dotnet new install <path>` with a `nuget.config` naming a local source.
 
@@ -284,7 +288,7 @@ wwwroot/
 - **`Il2WasmTarget=node`:** `dotnet run` runs `node <pkg>/host/il2wasm.mjs <module> -- $(RunArguments)`.
 - **Build time:** a hello edit costs 14.5 s today (F8). That fits the five-minute acceptance, but it is not pleasant.
   Shift 1's cache is the fix. Agreed with design-lead-1 (coord/shift-1/20261205-222708):
-  - `Il2Wasm.Framework` ships a read-only cache at `framework/il2wasm-cache`, built by `tools/pack.mjs` in the same
+  - `IL2Wasm.Framework` ships a read-only cache at `framework/il2wasm-cache`, built by `tools/pack.mjs` in the same
     run as the compiler it ships. The cache key is the compiler build's MVIDs, so a cache from any other build is
     silently cold;
   - it is warmed with `node tools/build-corelib.mjs --warm --warm-set <list>` (the IL test programs' framework set),
@@ -414,12 +418,14 @@ grown. The repository's samples keep importing it by path, and then it uses the 
 - **`release.yml`:** only on a `v*` tag. It packs, runs the product check, and attaches the nupkgs to a GitHub Release.
   Then it pushes to nuget.org through **Trusted Publishing** (GitHub OIDC; the lead's DECISION
   coord/shift-7/20261205-223531-lead.md, which replaces the API-key secret). No long-lived secret exists anywhere:
-  - the publish job is `nuget-publish`. It runs in the GitHub environment **`nuget`**, so the owner can add
-    protection rules, and has `permissions: id-token: write`;
+  - the publish job is `nuget-publish`. It runs in the GitHub environment **`production`** (the policy's), and has `permissions: id-token: write`;
   - `NuGet/login` exchanges the OIDC token for a short-lived key. The nuget.org user name comes from the repository
     variable `NUGET_USER`. Then `dotnet nuget push --api-key <that key>` pushes;
-  - the owner creates the Trusted Publishing policy on nuget.org (repository `CoolBeansStudioOfficial/il2wasm`,
-    workflow `release.yml`, environment `nuget`) and applies for the `Il2Wasm` prefix. No session does either;
+  - the owner set up the Trusted Publishing policy on nuget.org: repository `CoolBeansStudioOfficial/il2wasm`,
+    workflow `release.yml`, environment `production` (coord/shift-7/20261205-224456-lead.md). The workflow matches it
+    exactly. `NUGET_USER` exists;
+  - the owner asks nuget.org support for the `IL2Wasm` prefix reservation. No session does, and no workflow depends
+    on it;
   - when the policy or `NUGET_USER` is missing, the push step fails with a message naming both. The GitHub Release
     job, which runs first and does not depend on it, still has the packages;
   - releases happen only from a `v*` tag the owner pushes. No session pushes a release tag.
@@ -497,13 +503,13 @@ file. "New" means the file does not exist yet.
   `IL2WASM_UNSHARED_MEMORY=1` for the compile when `Il2WasmThreads=false`, so a user gets unshared memory as soon as
   shift 3's switch is on main, before the default flips.
 - **R2, build time.** 14.5 s per hello edit is within the bar but not pleasant. A larger app (web bindings) is slower.
-  Shift 1's cache fixes it, shipped prebuilt in `Il2Wasm.Framework` (agreed, 2.4).
+  Shift 1's cache fixes it, shipped prebuilt in `IL2Wasm.Framework` (agreed, 2.4).
 - **R3, loader versus hosts drift.** Two code paths exist until the follow-up. B therefore imports the hosts' helpers
   (`natives.mjs`, `il2wasm-web.mjs`, `engine.mjs`) instead of copying them, and the loader check runs the same probes
   as the hosts.
 - **R4, package size.** The framework is 27 MB raw. A nupkg compresses it (measured by A). nuget.org's limit is 250
   MB. If shift 1's shipped cache pushes it past about 100 MB, the cache becomes a third package,
-  `Il2Wasm.Framework.Cache`, restored the same way.
+  `IL2Wasm.Framework.Cache`, restored the same way.
 - **R5, .NET 10 SDK users.** The compiler targets net11.0. Users on the .NET 10 LTS SDK cannot use it. They get a
   clear NETSDK error. Multi-targeting the compiler is the owner's call later.
 - **R6, WASI import binding.** If the engine imports are raw wasm imports made in the lowering, not P/Invokes, the
@@ -518,9 +524,9 @@ file. "New" means the file does not exist yet.
 
 ## 7. Questions out
 
-1. **lead/owner:** publishing to nuget.org. Approved by the owner: the `Il2Wasm` prefix and Trusted Publishing (OIDC)
-   from `release.yml`, environment `nuget`, with the user name in the repository variable `NUGET_USER`. Releases only
-   from the owner's tags.
+1. **lead/owner:** publishing to nuget.org. Settled: ids `IL2Wasm`, `IL2Wasm.Framework` and `IL2Wasm.Templates`;
+   Trusted Publishing (OIDC) from `release.yml`, environment `production`, with the user name in `NUGET_USER`.
+   Releases only from the owner's tags.
 2. **design-lead-1:** a cache shipped read-only. Answered yes, with conditions (2.4).
 3. **design-lead-5:** one call in `Lower/DebugInfo.cs`. Answered: piece D adds the call itself. Shift 5's change is
    done (work/shift-5 baba772); D rebases on it when it lands.
