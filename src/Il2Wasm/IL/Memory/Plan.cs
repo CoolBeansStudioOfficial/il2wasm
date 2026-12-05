@@ -722,7 +722,7 @@ public static class Plan
                         }
                         // (only what a store that can reach here put in the variable: a value made on another path is
                         // not in it, and a release of it here would release a value never made, BigInteger's span ctor)
-                        if (n.Op is Opc.LocA or Opc.VarLd) { if (varBases.TryGetValue((int)n.I, out var vb)) l = vb.Where(x => x.Block == null || Reaches(x.Block, b)).OrderBy(x => x.Id).ToList(); }
+                        if (n.Op is Opc.LocA or Opc.VarLd) { if (varBases.TryGetValue((int)n.I, out var vb)) l = vb.Where(x => x.Block == null || ReachesNode(x, n, b)).OrderBy(x => x.Id).ToList(); }
                         else if (Ownership.Derives(n) && !IsInserted(n))
                             foreach (var a in n.A)
                             {
@@ -746,6 +746,30 @@ public static class Plan
         bool Reaches(Block from, Block to)
         {
             if (from == to) return true;
+            return ReachedFrom(to).Contains(from);
+        }
+
+        // (a value made later in the read's own block reaches the read only around a loop: a span argument's length
+        // read before ArrayPool.Rent, the rented array later copied into through the span's address, is not given the
+        // array as a base, which put the array's last use before its definition and freed it at once: Stream.Write(ReadOnlySpan))
+        Dictionary<Node, int>? _codeIndex;
+        bool ReachesNode(Node def, Node use, Block b)
+        {
+            if (def.Block != b) return Reaches(def.Block!, b);
+            if (b.Phis.Contains(def)) return true;
+            if (_codeIndex == null)
+            {
+                _codeIndex = [];
+                foreach (var x in _body.Blocks) for (int i = 0; i < x.Code.Count; i++) _codeIndex[x.Code[i]] = i;
+            }
+            int di = _codeIndex.TryGetValue(def, out int d0) && b.Code[d0] == def ? d0 : b.Code.IndexOf(def);
+            int ui = _codeIndex.TryGetValue(use, out int u0) && b.Code[u0] == use ? u0 : b.Code.IndexOf(use);
+            if (di < 0 || ui < 0 || di < ui) return true;
+            return ReachedFrom(b).Contains(b);
+        }
+
+        HashSet<Block> ReachedFrom(Block to)
+        {
             _reachedFrom ??= [];
             if (!_reachedFrom.TryGetValue(to, out var set))
             {
@@ -762,7 +786,7 @@ public static class Plan
                 while (work.Count > 0) foreach (var p in _flowPreds.GetValueOrDefault(work.Pop()) ?? []) if (set.Add(p)) work.Push(p);
                 _reachedFrom[to] = set;
             }
-            return set.Contains(from);
+            return set;
         }
 
         bool SetBases(Node n, List<Node> l)
