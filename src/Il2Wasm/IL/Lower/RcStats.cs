@@ -59,7 +59,6 @@ public sealed class RcStats
     // ------------------------------------------------------------------ the lowering's tags
 
     readonly HashSet<ushort> _tags = [];
-    readonly Dictionary<WasmFunction, int> _lastTagged = [];
     readonly List<(WasmFunction Fn, int At, ushort Tag)> _pending = [];
 
     static bool IsCountCall(in Instr x) => x.Op == WOp.Call && x.Ref is WasmFunction g && IsCountFn(g.Name);
@@ -79,16 +78,28 @@ public sealed class RcStats
         lock (_tags)
         {
             _tags.Add(tag);
-            var body = e.Fn.Body;
-            int from = _lastTagged.TryGetValue(e.Fn, out int l) ? l : 0;
-            for (int i = body.Count - 1; i >= from; i--)
+            // (every caller asks before it emits the count call: the call this tags is the first untagged one from here.
+            // Resolved at the function's next tag, or at the end; looking back instead tagged an earlier count call that
+            // had no tag of its own, an implied one, and every later tag of the function drifted by one)
+            ResolvePending(e.Fn);
+            _pending.Add((e.Fn, e.Fn.Body.Count, tag));
+        }
+    }
+
+    void ResolvePending(WasmFunction only)
+    {
+        for (int k = 0; k < _pending.Count; k++)
+        {
+            var (fn, at, tag) = _pending[k];
+            if (fn != only) continue;
+            var body = fn.Body;
+            for (int i = at; i < body.Count; i++)
             {
                 if (!IsCountCall(body[i]) || _tags.Contains(body[i].Cause)) continue;
                 var x = body[i]; x.Cause = tag; body[i] = x;
-                _lastTagged[e.Fn] = i + 1;
-                return;
+                _pending.RemoveAt(k--);
+                break;
             }
-            _pending.Add((e.Fn, body.Count, tag));
         }
     }
 

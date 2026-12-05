@@ -503,6 +503,27 @@ public sealed class MethodSummary
         }
         if (addr.Type is ByRefType br) { Stores.Add(MemKey.Slot(br.ParameterType)); return; }
         if (stored != null && addr.Kind == VK.Ptr && addr.Type is not PointerType && addr.Type?.IsPointer != true && addr.Op is Opc.Arg) { Stores.Add(MemKey.Slot(stored)); return; }
+        // (a raw store of a primitive value, a char written into a string being made: it writes memory of that type and
+        // no reference, as a store through a ref of that type does (IntrinsicSignatures' Chars, NoReferences). Not a
+        // native int, nor in the runtime's own code: those may write an object's address as a number.
+        // IL2WASM_NO_RAW_PRIMITIVE_STORES=1: anything)
+        if (!s_noRawPrimitive && stored is { IsPrimitive: true } && stored.Category is not (TypeFlags.IntPtr or TypeFlags.UIntPtr)
+            && body.Method.OwningType is MetadataType ot && !(ot.Module == ot.Context.SystemModule && ot.GetNamespace().StartsWith("Il2Wasm", StringComparison.Ordinal)))
+        {
+            // (stind.i2 writes a char as an Int16: every primitive of the width, as a slot and as an element)
+            foreach (var w in SameWidth(stored)) { var pt = stored.Context.GetWellKnownType(w); Stores.Add(MemKey.Slot(pt)); Stores.Add(MemKey.Elem(pt)); }
+            return;
+        }
         WildStores = true;
     }
+
+    static WellKnownType[] SameWidth(TypeDesc t) => t.Category switch
+    {
+        TypeFlags.Boolean or TypeFlags.SByte or TypeFlags.Byte => [WellKnownType.Boolean, WellKnownType.SByte, WellKnownType.Byte],
+        TypeFlags.Char or TypeFlags.Int16 or TypeFlags.UInt16 => [WellKnownType.Char, WellKnownType.Int16, WellKnownType.UInt16],
+        TypeFlags.Int32 or TypeFlags.UInt32 or TypeFlags.Single => [WellKnownType.Int32, WellKnownType.UInt32, WellKnownType.Single],
+        _ => [WellKnownType.Int64, WellKnownType.UInt64, WellKnownType.Double],
+    };
+
+    static readonly bool s_noRawPrimitive = Environment.GetEnvironmentVariable("IL2WASM_NO_RAW_PRIMITIVE_STORES") == "1";
 }

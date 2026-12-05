@@ -144,10 +144,26 @@ export function report(a, { top = 20, by = 'site' } = {}) {
   return out.join('\n');
 }
 
+/// The count sites a module has (static: emitted, not run), per owner: helpers' own sites and the runtime's left out
+/// (they are the same in both builds), each call of a struct helper one site.
+export function staticSites(a) {
+  const by = {};
+  let total = 0;
+  for (const s of a.sites) {
+    if (!s || s.owner === 'helper' || isRuntime(s)) continue;
+    by[s.owner] = (by[s.owner] ?? 0) + 1;
+    total++;
+  }
+  return { total, by };
+}
+
 export function share(plan, naive) {
   const p = totals(plan), n = totals(naive);
   const s = (a, b) => (b > 0 ? 1 - a / b : 0);
+  const ps = staticSites(plan), ns = staticSites(naive);
   return {
+    staticPlan: ps.total, staticNaive: ns.total, staticShare: s(ps.total, ns.total),
+    staticByOwner: Object.fromEntries(Object.keys({ ...ns.by, ...ps.by }).map((k) => [k, { plan: ps.by[k] ?? 0, naive: ns.by[k] ?? 0, share: s(ps.by[k] ?? 0, ns.by[k] ?? 0) }])),
     plan: p.ops, naive: n.ops, share: s(p.ops, n.ops),
     planWithoutRuntime: p.withoutRuntime, naiveWithoutRuntime: n.withoutRuntime, shareWithoutRuntime: s(p.withoutRuntime, n.withoutRuntime),
     byOwner: Object.fromEntries(Object.keys({ ...n.byOwner, ...p.byOwner }).map((k) => [k, { plan: p.byOwner[k]?.ops ?? 0, naive: n.byOwner[k]?.ops ?? 0, share: s(p.byOwner[k]?.ops ?? 0, n.byOwner[k]?.ops ?? 0) }])),
@@ -157,6 +173,10 @@ export function share(plan, naive) {
 function shareText(x) {
   const lines = [`removal share: ${(100 * x.share).toFixed(1)}% (${fmt(x.plan)} of ${fmt(x.naive)} naive count operations run); without the runtime ${(100 * x.shareWithoutRuntime).toFixed(1)}% (${fmt(x.planWithoutRuntime)} of ${fmt(x.naiveWithoutRuntime)})`];
   for (const [k, v] of Object.entries(x.byOwner)) lines.push(`  ${k.padEnd(12)} ${fmt(v.plan).padStart(14)} of ${fmt(v.naive).padStart(14)}  ${(100 * v.share).toFixed(1)}% removed`);
+  if (x.staticNaive != null) {
+    lines.push(`static removal share (count sites in the module, the runtime's aside): ${(100 * x.staticShare).toFixed(1)}% (${fmt(x.staticPlan)} of ${fmt(x.staticNaive)} naive sites)`);
+    for (const [k, v] of Object.entries(x.staticByOwner)) lines.push(`  ${k.padEnd(12)} ${fmt(v.plan).padStart(14)} of ${fmt(v.naive).padStart(14)}  ${(100 * v.share).toFixed(1)}% removed`);
+  }
   return lines.join('\n');
 }
 

@@ -339,6 +339,7 @@ public static class Plan
     /// <summary>IL2WASM_NO_FORWARD_AS=1: Unsafe.As(object)'s result is counted as a call's (a retain, a release).</summary>
     static readonly bool s_noPersistent = Environment.GetEnvironmentVariable("IL2WASM_NO_PERSISTENT_LOADS") == "1";
     static readonly bool s_noForwardAs = Environment.GetEnvironmentVariable("IL2WASM_NO_FORWARD_AS") == "1";
+    static readonly bool s_noCastForward = Environment.GetEnvironmentVariable("IL2WASM_NO_CAST_FORWARD") == "1";
 
     /// <summary>Unsafe.As&lt;T&gt;(object), the reference forwarding cast (lowering's intrinsic: its operand as it is).</summary>
     internal static bool IsForwardingAs(Node n) => n.Op == Opc.Call && n.Sub == (byte)CallKind.Direct && n.Kind == VK.Ref && n.A.Length == 1 && n.A[0].Kind == VK.Ref
@@ -460,7 +461,10 @@ public static class Plan
                 foreach (var b in _body.Blocks)
                     foreach (var v in b.Code)
                     {
-                        if (!IsForwardingAs(v) || !_kind.ContainsKey(v)) continue;
+                        // (and a cast, castclass or isinst: the same object or null, 2.1's forwarding operations.
+                        // IL2WASM_NO_CAST_FORWARD=1: a cast of a value this body owns takes a count of its own)
+                        if (!(IsForwardingAs(v) || !s_noCastForward && v.Op is Opc.CastClass or Opc.IsInst && v.Kind == VK.Ref && v.A.Length == 1 && v.A[0].Kind == VK.Ref) || !_kind.ContainsKey(v)) continue;
+                        if (v.Op is Opc.CastClass or Opc.IsInst && KindOf(v) == OwnKind.Guaranteed) continue;
                         var a = v.A[0];
                         var k = KindOf(a);
                         if (k == OwnKind.Trivial) { _kind[v] = OwnKind.Trivial; _path.Remove(v); }

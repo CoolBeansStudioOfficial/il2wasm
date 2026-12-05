@@ -1563,6 +1563,7 @@ public sealed partial class ProgramSolution
     }
 
     static readonly bool s_noDestroyFieldSets = Environment.GetEnvironmentVariable("IL2WASM_NO_DESTROY_FIELD_SETS") == "1";
+    static readonly bool s_noHeldCastFilter = Environment.GetEnvironmentVariable("IL2WASM_NO_HELD_CAST_FILTER") == "1";
 
     /// <summary>What a constructed type's destroy can release: its counted children (ChildTypes), with a reference field
     /// of a class, or an array's reference elements, narrowed to the types the type sets say a load of it gives
@@ -1575,7 +1576,11 @@ public sealed partial class ProgramSolution
         if (x is ArrayType at)
         {
             if (!Il2Wasm.IL.Ir.Kinds.Counted(at.ElementType)) yield break;
-            if (!at.ElementType.IsValueType && ElementsHold(at.ElementType) is { } eh) { foreach (var h in eh) yield return h; }
+            // (an array's elements are of its element type: a store through a covariant view, an object[] that is a
+            // string[], is checked against the array's own element type, so the element key's other types, which a store
+            // into an aliasing key adds, are never in this array: ElementsHoldExact. A field holds values of its type, as
+            // a load of it reads them, ReadKey. IL2WASM_NO_HELD_CAST_FILTER=1: all of the keys' types)
+            if (!at.ElementType.IsValueType && (s_noHeldCastFilter ? ElementsHold(at.ElementType) : ElementsHoldExact(at.ElementType)) is { } eh) { foreach (var h in eh) yield return h; }
             else yield return at.ElementType;
             yield break;
         }
@@ -1583,7 +1588,7 @@ public sealed partial class ProgramSolution
             foreach (var f in t.GetFields())
             {
                 if (f.IsStatic || f.FieldType.IsPointer || f.FieldType.IsByRef || f.FieldType.IsFunctionPointer || f.FieldType.IsGenericParameter || !Il2Wasm.IL.Ir.Kinds.Counted(f.FieldType)) continue;
-                if (!f.FieldType.IsValueType && FieldHolds(f) is { } held) { foreach (var h in held) yield return h; }
+                if (!f.FieldType.IsValueType && FieldHolds(f) is { } held) { foreach (var h in held) if (s_noHeldCastFilter || h.CanCastTo(f.FieldType)) yield return h; }
                 else yield return f.FieldType;
             }
     }
