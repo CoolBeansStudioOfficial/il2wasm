@@ -312,6 +312,11 @@ it fails. Only the common ones are listed; the header comment of each file names
 | `IL2WASM_NO_HANDOVER`, `IL2WASM_NO_OWNED_ENTRY` | the call rule's hand-over; owned-entry variants |
 | `IL2WASM_NO_BORROW_RETURN` | borrowed-return variants |
 | `IL2WASM_NO_FRAME_OBJECTS` | `FrameOwned` allocation |
+| `IL2WASM_NO_UNWIND_ELIDE` | unwind-free values: an Owned ref that is surely held at its releases and held at no instruction that may throw gets no unwind release, no zeroing and no cleanup local (`FunctionLowering.Plan.cs`, `FindUnwindFree`) |
+| `IL2WASM_NO_CAST_FORWARD` | `castclass`/`isinst` of a ref forwarded as a borrow of its operand (an Owned operand, or an argument path without steps) |
+| `IL2WASM_NO_HELD_CAST_FILTER` | held types of a release: a field's or an element's solved holds filtered to what its declared type admits |
+| `IL2WASM_NO_RAW_PRIMITIVE_STORES` | a raw store of a primitive outside `Il2Wasm.*` writes the same-width primitive slots and elements only, not every key |
+| `IL2WASM_NO_INLINED_INTRINSICS` | a call the inliner lowers inline, with no summary, takes its intrinsic effects (and `Generics.New` its made constructor's) |
 | `IL2WASM_NO_INIT_STORES`, `IL2WASM_NO_INIT_ONLY` | known-null old values at stores; init-only keys |
 | `IL2WASM_NO_GROUPS` | the whole cycle analysis (no type is cycle-capable) |
 | `IL2WASM_NO_CHAIN_PROOFS`, `_DOWN_STORES`, `_FRESH_STORES`, `_ISO_STORES`, `_CONSTRUCTION_EDGES`, `_OWNED_ARRAYS`, `_TYPESET_HUBS` | each proof of 5.2 |

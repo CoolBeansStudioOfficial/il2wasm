@@ -708,6 +708,8 @@ sealed class Analyzer
             foreach (var t in ts) if (Release(g, alias, t)) return true;
             return false;
         }
+        // (Generics.New<T..>("Name`n") makes exactly Name<T..>: its result typed object is that type)
+        if (v.Op == Opc.Call && v.X is MethodDesc nm && MethodSummary.NewByName(nm, v) is { } made) return Release(g, alias, made.OwningType);
         return Release(g, alias, v.Type);
     }
 
@@ -830,11 +832,21 @@ sealed class Analyzer
     /// exception can reach (the callee may write on its way out, and the handler uses the borrow), else only what the
     /// callees may write on the runs that return (ProgramSolution.ReturnMods: a throw helper's work is then none of
     /// the group's business, since the group is dead if it throws). IL2WASM_NO_RETURN_MODS=1: always the whole Mods.</summary>
+    static readonly bool s_noInlinedIntrinsics = Environment.GetEnvironmentVariable("IL2WASM_NO_INLINED_INTRINSICS") == "1";
+
     (KeySet Effects, bool Intrinsic) CallEffect(Node n, HashSet<Node> members)
     {
         if (n.Op == Opc.CallI || n.X is not MethodDesc m) return (KeySet.All, false);
-        if (n.Op == Opc.Call && _intrinsics.Contains(m))
+        // (an intrinsic of an inlined callee is not in this method's summary: known by the method itself.
+        // IL2WASM_NO_INLINED_INTRINSICS=1: such a call is an unknown call, anything)
+        if (n.Op == Opc.Call && (_intrinsics.Contains(m) || !s_noInlinedIntrinsics && !_ctx.Solution.Covers(m) && _ctx.Solution.LoweredInline(m)))
         {
+            // (Generics.New<T..>("Name`n") runs the default constructor of the type it makes: its effects too)
+            if (MethodSummary.NewByName(m, n) is { } made)
+            {
+                bool full0 = Borrows.NoReturnMods || Ownership.ExceptionSuccs(n.Block).Any(h => _info!.LiveIn.TryGetValue(h, out var li) && li.Overlaps(members));
+                return (ProgramSolution.IntrinsicEffects(_ctx.Solution, _ctx.Method, m).Join(_pb.MethodEffects(made, full0), _ctx.Solution.Pool), true);
+            }
             // (Interlocked.Exchange(ref this._f, v) and the like: the key of the address, as Summary records it)
             if (IntrinsicSignatures.WritesThroughFirstRef(m) && n.A.Length > 0 && MethodSummary.AddressKey(n.A[0]) is { } ak)
                 return (new KeySet(_ctx.Solution.Pool.Of(_pb.Id(ak)), false), true);
@@ -1142,6 +1154,9 @@ sealed class ProgramBorrows
         _calls[t] = r;
         return r;
     }
+
+    /// <summary>A method's effects as a call of it has them: the whole Mods and release effects, or the return path's.</summary>
+    public KeySet MethodEffects(MethodDesc t, bool full) => full ? Of(t) : OfReturn(t);
 
     KeySet OfReturn(MethodDesc t)
     {

@@ -361,6 +361,8 @@ public sealed class Solver
 public sealed partial class ProgramSolution
 {
     readonly IReachHost _host;
+    /// <summary>Lowering expands a call of the method in place (an intrinsic: IReachHost.LoweredInline).</summary>
+    public bool LoweredInline(MethodDesc m) => _host.LoweredInline(m);
     /// <summary>A covered method's body before lowering takes it (Signatures.Compute reads it; null once taken or when there is none).
     /// Use BodyOf when you need a body (it imports again when the held one is gone); HeldBody when you would rather skip the method than pay for an import.</summary>
     public Func<MethodDesc, Il2Wasm.IL.Ir.Body?> BodyOf { get; internal set; } = _ => null;
