@@ -531,8 +531,15 @@ function report(cases) {
 
 if (command === 'merge-oracle') {
   // (records are matched by the case's directory: the checkouts' line endings may differ, so its hash may)
-  const from = opt('--from'), as = opt('--as');
+  let from = opt('--from');
+  const as = opt('--as');
   if (!from || !as || !otherAnswers.includes(as)) { console.error(`usage: merge-oracle --from <oracle dir> --as <${otherAnswers.join('|')}>`); process.exit(2); }
+  // (a downloaded artifact keeps the path below its upload pattern's wildcard: <from>/work-<commit>/oracle/*.json. The
+  // netwasm workflow merged nothing for that reason: "0 records ... 0 without a record here")
+  if (existsSync(from) && !readdirSync(from).some((f) => f.endsWith('.json'))) {
+    const inner = join(from, `work-${commit.slice(0, 12)}`, 'oracle');
+    if (existsSync(inner)) from = inner;
+  }
   let added = 0, same = 0, missing = 0;
   for (const f of readdirSync(from).filter((f) => f.endsWith('.json'))) {
     const mine = readJson(join(work, 'oracle', f), null), theirs = readJson(join(from, f), null);

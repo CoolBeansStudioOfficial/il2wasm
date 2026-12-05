@@ -80,7 +80,14 @@ namespace System.Runtime.CompilerServices
         }
 
                 [return: NotNullIfNotNull(nameof(obj))]
-        public static object? GetObjectValue(object? obj) => obj;
+        public static object? GetObjectValue(object? obj)
+        {
+            // (CoreCLR's: a boxed value type is copied, unless it is a primitive or an enum; anything else is itself)
+            if (obj is not ValueType) return obj;
+            Type t = obj.GetType();
+            if (t.IsPrimitive || t.IsEnum) return obj;
+            return object.CloneOf(obj);
+        }
 
         [RequiresUnreferencedCode("Trimmer can't guarantee existence of class constructor")]
         public static void RunClassConstructor(RuntimeTypeHandle type)

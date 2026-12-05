@@ -687,7 +687,9 @@ public static class Plan
 
         void FindBases()
         {
-            var varBases = new Dictionary<int, HashSet<Node>>();
+            // (each slot's bases with the write that put them there: a read sees a write only along a path no whole store
+            // of the slot cuts)
+            var varBases = new Dictionary<int, HashSet<(Node Base, Node Write)>>();
             for (bool changed = true; changed;)
             {
                 changed = false;
@@ -711,18 +713,21 @@ public static class Plan
                             foreach (var y in kept)
                             {
                                 if (!varBases.TryGetValue(slot, out var set)) varBases[slot] = set = [];
-                                changed |= set.Add(y);
+                                changed |= set.Add((y, n));
                             }
                         }
                         if (n.Op == Opc.VarSt && n.A.Length > 0 && _bases.TryGetValue(n.A[0], out var sb))
                         {
                             if (!varBases.TryGetValue((int)n.I, out var set)) varBases[(int)n.I] = set = [];
-                            foreach (var x in sb) changed |= set.Add(x);
+                            foreach (var x in sb) changed |= set.Add((x, n));
                             continue;
                         }
                         // (only what a store that can reach here put in the variable: a value made on another path is
-                        // not in it, and a release of it here would release a value never made, BigInteger's span ctor)
-                        if (n.Op is Opc.LocA or Opc.VarLd) { if (varBases.TryGetValue((int)n.I, out var vb)) l = vb.Where(x => x.Block == null || Reaches(x.Block, b)).OrderBy(x => x.Id).ToList(); }
+                        // not in it, and a release of it here would release a value never made, BigInteger's span ctor.
+                        // Nor what a later whole store replaced: in a loop that makes a span over a new array each pass,
+                        // `var s = a.AsSpan(); ... s.CopyTo(new byte[n])`, the array a pass made is not in the next pass's
+                        // span, and keeping it there made it live round the loop, past its own definition)
+                        if (n.Op is Opc.LocA or Opc.VarLd) { if (varBases.TryGetValue((int)n.I, out var vb)) l = vb.Where(e => WriteReaches(e.Write, n, (int)n.I)).Select(e => e.Base).Distinct().OrderBy(x => x.Id).ToList(); }
                         else if (Ownership.Derives(n) && !IsInserted(n))
                             foreach (var a in n.A)
                             {
@@ -739,30 +744,48 @@ public static class Plan
             }
         }
 
-        // the blocks from which a block can be reached (control flow, a finally's end to its leave targets, a try's
-        // blocks to its handlers)
-        Dictionary<Block, HashSet<Block>>? _reachedFrom;
-        Dictionary<Block, List<Block>>? _flowPreds;
-        bool Reaches(Block from, Block to)
+        // whether what a write put in a variable slot can still be there at a read of it: a path from the write to the
+        // read (control flow, a finally's end to its leave targets, a try's blocks to its handlers) with no whole store
+        // of the slot (VarSt) on it. A block that stores the slot ends the path there, but its handlers still see the
+        // value (an exception before the store)
+        Dictionary<(Node, int), HashSet<Block>>? _writeReach;
+        Dictionary<Block, List<Block>>? _flowSuccs;
+        Dictionary<Node, int>? _pos;
+
+        bool WriteReaches(Node write, Node read, int slot)
         {
-            if (from == to) return true;
-            _reachedFrom ??= [];
-            if (!_reachedFrom.TryGetValue(to, out var set))
+            if (_pos == null) { _pos = []; foreach (var x in _body.Blocks) for (int i = 0; i < x.Code.Count; i++) _pos[x.Code[i]] = i; }
+            var wb = write.Block;
+            var rb = read.Block;
+            int wi = _pos.GetValueOrDefault(write, -1), ri = _pos.GetValueOrDefault(read, -1);
+            if (wi < 0 || ri < 0) return true;
+            if (wb == rb && wi < ri && !StoresSlot(rb, slot, wi + 1, ri)) return true;
+            _writeReach ??= [];
+            if (!_writeReach.TryGetValue((write, slot), out var entered))
             {
-                if (_flowPreds == null)
+                if (_flowSuccs == null)
                 {
-                    _flowPreds = _body.Blocks.ToDictionary(x => x, _ => new List<Block>());
                     var ends = Ownership.FinallyEnds(_body);
-                    foreach (var x in _body.Blocks)
-                        foreach (var s in x.Succs.Concat(ends.GetValueOrDefault(x) ?? []).Concat(Ownership.ExceptionSuccs(x)))
-                            if (_flowPreds.TryGetValue(s, out var ps)) ps.Add(x);
+                    _flowSuccs = _body.Blocks.ToDictionary(x => x, x => x.Succs.Concat(ends.GetValueOrDefault(x) ?? []).Distinct().ToList());
                 }
-                set = [];
-                var work = new Stack<Block>(); work.Push(to);
-                while (work.Count > 0) foreach (var p in _flowPreds.GetValueOrDefault(work.Pop()) ?? []) if (set.Add(p)) work.Push(p);
-                _reachedFrom[to] = set;
+                entered = [];
+                var work = new Stack<Block>();
+                void Leave(Block x, bool cut)
+                {
+                    if (!cut) foreach (var s in _flowSuccs.GetValueOrDefault(x) ?? []) if (entered.Add(s)) work.Push(s);
+                    foreach (var s in Ownership.ExceptionSuccs(x)) if (entered.Add(s)) work.Push(s);
+                }
+                Leave(wb, StoresSlot(wb, slot, wi + 1, wb.Code.Count));
+                while (work.Count > 0) { var x = work.Pop(); Leave(x, StoresSlot(x, slot, 0, x.Code.Count)); }
+                _writeReach[(write, slot)] = entered;
             }
-            return set.Contains(from);
+            return entered.Contains(rb) && !StoresSlot(rb, slot, 0, ri);
+        }
+
+        static bool StoresSlot(Block b, int slot, int from, int to)
+        {
+            for (int i = from; i < to; i++) if (b.Code[i] is { Op: Opc.VarSt } st && (int)st.I == slot) return true;
+            return false;
         }
 
         bool SetBases(Node n, List<Node> l)
