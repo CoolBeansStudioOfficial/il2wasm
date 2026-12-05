@@ -1819,28 +1819,33 @@ public sealed partial class IlCompiler
             var e = new Emitter(rcf);
             int tid = e.AddLocal(ValType.I32);
             e.Get(0); e.Load(WOp.I32Load, 4); e.Set(tid);
+            // (each constructed type with counts: its id and its case; types whose cases are alike share one test, of
+            // all their ids: SharedCases)
+            var rcCases = new List<(int id, Action body)>();
             foreach (var x in _constructedOrder)
             {
                 if (x is ArrayType at)
                 {
                     if (!Kinds.Counted(at.ElementType)) continue;
-                    e.Get(tid); e.I32(Final(x)); e.Op(WOp.I32Eq); e.If();
-                    e.Get(0); e.I32(ArrayDataOffset(at)); e.Op(WOp.I32Add); e.Get(0); e.Load(WOp.I32Load, 12); e.Call(Rt.Range(at.ElementType, true));
-                    e.Op(WOp.Return); e.End();
+                    rcCases.Add((Final(x), () =>
+                    {
+                        e.Get(0); e.I32(ArrayDataOffset(at)); e.Op(WOp.I32Add); e.Get(0); e.Load(WOp.I32Load, 12); e.Call(Rt.Range(at.ElementType, true));
+                        e.Op(WOp.Return);
+                    }));
                     continue;
                 }
                 if (x.IsValueType)
                 {
                     if (!Kinds.Counted(x)) continue;
-                    e.Get(tid); e.I32(Final(x)); e.Op(WOp.I32Eq); e.If();
-                    e.Get(0); e.I32(IlContext.ObjectHeader); e.Op(WOp.I32Add); e.Call(Rt.RetainStruct(x)); e.Op(WOp.Return); e.End();
+                    var vx = x;
+                    rcCases.Add((Final(x), () => { e.Get(0); e.I32(IlContext.ObjectHeader); e.Op(WOp.I32Add); e.Call(Rt.RetainStruct(vx)); e.Op(WOp.Return); }));
                     continue;
                 }
                 var refs = new List<FieldDesc>();
                 for (TypeDesc? c = x; c != null; c = c.BaseType)
                     foreach (var fd in c.GetFields()) if (!fd.IsStatic && Kinds.Counted(fd.FieldType)) refs.Add(fd);
                 if (refs.Count == 0) continue;
-                e.Get(tid); e.I32(Final(x)); e.Op(WOp.I32Eq); e.If();
+                rcCases.Add((Final(x), () => {
                 foreach (var fd in refs)
                 {
                     if (Kinds.Of(fd.FieldType) == VK.Ref)
@@ -1860,7 +1865,14 @@ public sealed partial class IlCompiler
                     }
                     else { e.Get(0); e.I32(IlContext.FieldOffset(fd)); e.Op(WOp.I32Add); e.Call(Rt.RetainStruct(fd.FieldType)); }
                 }
-                e.Op(WOp.Return); e.End();
+                e.Op(WOp.Return);
+                }));
+            }
+            var (rcBodies, rcOf) = SharedCases(e, rcCases.Select(c => c.body).ToList());
+            for (int d = 0; d < rcBodies.Count; d++)
+            {
+                EmitIdTest(e, tid, rcCases.Where((c, k) => rcOf[k] == d).Select(c => c.id));
+                e.If(); rcBodies[d](); e.End();
             }
         }
         // the type name table, in final id order

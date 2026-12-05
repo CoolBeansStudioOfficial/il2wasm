@@ -837,11 +837,13 @@ public sealed partial class IlCompiler
             int tid = e.AddLocal(ValType.I32);
             // (copy: the destination's type, its third argument)
             e.Get(kind == "copy" ? 2 : 0); e.Load(WOp.I32Load, 4); e.Set(tid);
+            // (each array type's case; types whose cases are alike share one test, of all their ids: SharedCases)
+            var cases = new List<(int id, Action body)>();
             foreach (var a in arrays)
             {
                 var et = a.ElementType;
                 int es = SizeOfAny(et);
-                e.Get(tid); e.I32(final(a)); e.Op(WOp.I32Eq); e.If();
+                cases.Add((final(a), () => {
                 switch (kind)
                 {
                     case "rank": e.I32(a.Rank); e.Op(WOp.Return); break;
@@ -919,7 +921,13 @@ public sealed partial class IlCompiler
                         e.Op(WOp.Return);
                         break;
                 }
-                e.End();
+                }));
+            }
+            var (bodies, caseOf) = SharedCases(e, cases.Select(c => c.body).ToList());
+            for (int d = 0; d < bodies.Count; d++)
+            {
+                EmitIdTest(e, tid, cases.Where((c, k) => caseOf[k] == d).Select(c => c.id));
+                e.If(); bodies[d](); e.End();
             }
             if (kind is "copy" or "clear") e.Op(WOp.Unreachable); else e.I32(0);
         }

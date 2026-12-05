@@ -107,16 +107,18 @@ public sealed partial class IlCompiler
         var others = cases.Where(c => !c.leaf).ToList();
         void Table(List<(int id, bool leaf, Action body)> cs, Label? rest)
         {
+            // (types whose cases are the same instructions share one case: the br_table sends their ids to it)
+            var (bodies, caseOf) = SharedCases(e, cs.Select(c => c.body).ToList());
             var dflt = e.Block();
-            var labels = new Label[cs.Count];
-            for (int k = cs.Count - 1; k >= 0; k--) labels[k] = e.Block();
+            var labels = new Label[bodies.Count];
+            for (int k = bodies.Count - 1; k >= 0; k--) labels[k] = e.Block();
             // (as far as the highest id with somewhere to go: a higher one takes the default)
             var targets = new Label[Math.Min(idCount, cs.Concat(rest != null ? others : []).Select(c => c.id).DefaultIfEmpty(-1).Max() + 1)];
             for (int k = 0; k < targets.Length; k++) targets[k] = dflt;
             if (rest != null) foreach (var c in others) targets[c.id] = rest;
-            for (int k = 0; k < cs.Count; k++) targets[cs[k].id] = labels[k];
+            for (int k = 0; k < cs.Count; k++) targets[cs[k].id] = labels[caseOf[k]];
             e.Get(tid); e.BrTable(targets, dflt);
-            foreach (var (_, _, body) in cs) { e.End(); body(); }
+            foreach (var body in bodies) { e.End(); body(); }
             e.End();
         }
         // (the leaves, and a type with no case: no depth count)
@@ -126,6 +128,74 @@ public sealed partial class IlCompiler
         e.End();
         EmitDestroyPrologue(e);
         Table(others, null);
+    }
+
+    static readonly bool s_noSharedCases = Environment.GetEnvironmentVariable("IL2WASM_NO_SHARED_CASES") == "1";
+
+    /// <summary>The cases of a dispatch on the type id that are the same instructions, one each (for size: the many
+    /// types whose destruction or copy is alike, as NativeAOT folds identical method bodies): each case is emitted once
+    /// to be compared, and taken back out; the distinct ones (as emitters of the instructions taken out) and, for each
+    /// case, the index of its distinct one. A case leaves by a return or a trap, and branches only inside itself, so its
+    /// instructions mean the same wherever they are put. The locals a case adds are numbered from the same first one for
+    /// every case; if two cases add locals of different types there, every case stays its own.
+    /// IL2WASM_NO_SHARED_CASES=1: every case its own.</summary>
+    internal static (List<Action> bodies, int[] caseOf) SharedCases(Emitter e, List<Action> cases)
+    {
+        var caseOf = new int[cases.Count];
+        if (s_noSharedCases) { for (int k = 0; k < cases.Count; k++) caseOf[k] = k; return (cases, caseOf); }
+        var body = e.Fn.Body; var locals = e.Fn.Locals;
+        int b0 = body.Count, l0 = locals.Count;
+        var taken = new List<(Instr[] ins, ValType[] locals)>();
+        foreach (var c in cases)
+        {
+            c();
+            taken.Add((body.GetRange(b0, body.Count - b0).ToArray(), locals.GetRange(l0, locals.Count - l0).ToArray()));
+            body.RemoveRange(b0, body.Count - b0);
+            locals.RemoveRange(l0, locals.Count - l0);
+        }
+        // (the locals every case may use: the longest list, if every other is the start of it)
+        var all = taken.Select(t => t.locals).OrderByDescending(l => l.Length).First();
+        if (taken.Any(t => !t.locals.AsSpan().SequenceEqual(all.AsSpan(0, t.locals.Length))))
+        {
+            // (emitted again, each its own)
+            for (int k = 0; k < cases.Count; k++) caseOf[k] = k;
+            return (cases, caseOf);
+        }
+        locals.AddRange(all);
+        var distinct = new List<Instr[]>();
+        var index = new Dictionary<CaseKey, int>();
+        for (int k = 0; k < taken.Count; k++)
+        {
+            var key = new CaseKey(taken[k].ins);
+            if (!index.TryGetValue(key, out int d)) { d = distinct.Count; distinct.Add(taken[k].ins); index[key] = d; }
+            caseOf[k] = d;
+        }
+        return (distinct.Select(ins => (Action)(() => body.AddRange(ins))).ToList(), caseOf);
+    }
+
+    /// <summary>A case's instructions, compared by what they encode (operation, immediates, the function, global or
+    /// address they name), not by their source positions.</summary>
+    sealed class CaseKey(Instr[] ins) : IEquatable<CaseKey>
+    {
+        readonly Instr[] _ins = ins;
+        public bool Equals(CaseKey? o)
+        {
+            if (o is null || o._ins.Length != _ins.Length) return false;
+            for (int i = 0; i < _ins.Length; i++)
+            {
+                ref readonly var a = ref _ins[i]; ref readonly var b = ref o._ins[i];
+                if (a.Op != b.Op || a.Imm != b.Imm || a.Imm2 != b.Imm2 || a.Inl != b.Inl || !RefEquals(a.Ref, b.Ref)) return false;
+            }
+            return true;
+        }
+        static bool RefEquals(object? a, object? b) => ReferenceEquals(a, b) || a is ValType or FuncType && a.Equals(b) || a is int[] x && b is int[] y && x.AsSpan().SequenceEqual(y);
+        public override bool Equals(object? obj) => Equals(obj as CaseKey);
+        public override int GetHashCode()
+        {
+            var h = new HashCode();
+            foreach (var i in _ins) { h.Add(i.Op); h.Add(i.Imm); h.Add(i.Imm2); }
+            return h.ToHashCode();
+        }
     }
 
     /// <summary>A case of rt.destroy is done: the epilogue, and return.</summary>
