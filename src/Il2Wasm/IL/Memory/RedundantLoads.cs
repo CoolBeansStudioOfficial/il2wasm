@@ -20,8 +20,12 @@ namespace Il2Wasm.IL.Memory;
 /// the set at a block the loads every predecessor has made (the same node); a block with a predecessor not seen yet (a loop's head,
 /// whose back edge comes later), in another exception region, or with none starts with nothing. Inlining leaves such pairs where one
 /// callee's `this` reads meet another's (List's `Count`, then its indexer's `_size` and `_items`), and with one load the null
-/// checks and bounds of the second are those of the first (NullFacts). Volatile loads, struct values and thread statics are left;
-/// a program that can start a thread is left alone. A release the plan puts between two loads may run a finalizer that writes the
+/// checks and bounds of the second are those of the first (NullFacts). Volatile loads, struct values and thread statics are left.
+/// In a program that can start a thread only the loads no other thread can write are merged (SPEC 4.5: what a thread cannot share
+/// keeps every single-thread optimization): a field of an object the thread escape analysis says no other thread can reach, by
+/// the same answer that lowering reads and writes the field plainly by (Memory/Threads.cs MayShareNode), and a static no worker
+/// touches that is not the runtime's own; nothing in a method the analysis does not cover (IL2WASM_NO_LOCAL_REDUNDANT_LOADS=1:
+/// none, as before). A release the plan puts between two loads may run a finalizer that writes the
 /// field: not a write here, as .NET's JIT does not take it for one (a finalizer runs when it likes). Returns the number of loads
 /// taken out; the plan of the body is then stale. IL2WASM_NO_REDUNDANT_LOADS=1: none.
 /// </summary>
@@ -29,6 +33,7 @@ public static class RedundantLoads
 {
     static readonly bool s_off = Environment.GetEnvironmentVariable("IL2WASM_NO_REDUNDANT_LOADS") == "1";
     static readonly bool s_trace = Environment.GetEnvironmentVariable("IL2WASM_REDUNDANT_LOADS_TRACE") == "1";
+    static readonly bool s_noLocal = Environment.GetEnvironmentVariable("IL2WASM_NO_LOCAL_REDUNDANT_LOADS") == "1";
     /// <summary>IL2WASM_REDUNDANT_LOADS_ADDRESSED=1 (a diagnostic): no load of a field whose address the body takes is merged.</summary>
     static readonly bool s_skipAddressed = Environment.GetEnvironmentVariable("IL2WASM_REDUNDANT_LOADS_ADDRESSED") == "1";
     public static int Total; static int s_taken;
@@ -38,10 +43,15 @@ public static class RedundantLoads
 
     public static int Run(PlanContext ctx, MethodPlan plan)
     {
-        if (s_off || ctx.Threaded || ctx.Summary is not { } summary) return 0;
+        if (s_off || ctx.Threaded && (s_noLocal || !ctx.Solution.Covers(ctx.Method)) || ctx.Summary is not { } summary) return 0;
         var body = ctx.Body;
         if (body.Blocks.Count == 0) return 0;
         var sol = ctx.Solution;
+        bool threaded = ctx.Threaded;
+        // (with threads: the load's place is this thread's alone)
+        bool Local(Node n, FieldDesc f) => !threaded || (n.Op == Opc.LdFld
+            ? !sol.ThreadEscape.MayShareNode(ctx.Method, n.A[0])
+            : !(f.OwningType is MetadataType { } ot && ot.GetNamespace() == "Il2Wasm.Runtime") && !sol.ThreadEscape.WorkerStatic(f));
         var pb = ProgramBorrows.Of(sol);
         var intrinsics = new HashSet<MethodDesc>(summary.Intrinsics);
         // (the intrinsics of the methods inlined into the body too: their summaries are not this method's)
@@ -91,7 +101,7 @@ public static class RedundantLoads
                 switch (n.Op)
                 {
                     case Opc.LdFld or Opc.LdSFld when n.X is FieldDesc f && n.Kind != VK.Struct && !n.Volatile && !(s_skipAddressed && addressed.Contains(f)) && !f.IsThreadStatic && !f.HasRva && !f.IsLiteral
-                        && (n.Op == Opc.LdSFld ? f.IsStatic : !f.IsStatic && n.A.Length > 0 && n.A[0].Kind == VK.Ref):
+                        && (n.Op == Opc.LdSFld ? f.IsStatic : !f.IsStatic && n.A.Length > 0 && n.A[0].Kind == VK.Ref) && Local(n, f):
                     {
                         var key = new LKey(n.Op, f, n.Op == Opc.LdFld ? n.A[0] : null);
                         if (avail.TryGetValue(key, out var earlier) && earlier.Kind == n.Kind && (s_limit < 0 || System.Threading.Interlocked.Increment(ref s_taken) <= s_limit))

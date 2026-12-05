@@ -479,7 +479,7 @@ public static class Signatures
                 case Opc.LdSFld when !s_noStaticReturn && steps.Count == 0 && v.Kind == VK.Ref && v.X is FieldDesc sf && sol.Persistent(sf):
                     return new BorrowPath(RootKind.Static, sol.Keys.Intern(MemKey.Static(sf)));
                 case Opc.Arg when v.Kind == VK.Ref:
-                    if (steps.Count > BorrowPath.MaxSteps) return null;
+                    if (steps.Count > 3) return null; // (three, as before four-step paths: Borrows.LeafOnlySteps)
                     steps.Reverse();
                     return new BorrowPath(RootKind.Arg, (int)v.I, steps.ToArray());
                 case Opc.LdFld or Opc.LdFldA when v.X is FieldDesc { IsStatic: false } f && v.A.Length == 1:

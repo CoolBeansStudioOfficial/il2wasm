@@ -1,7 +1,8 @@
 namespace Il2Wasm.Wasm;
 
 /// <summary>
-/// The counts' common case written out where they are counted, in a program without threads (section 5): a retain of
+/// The counts' common case written out where they are counted, in a program without threads (section 5), and with
+/// threads for the plain counts (rt.retain_plain, rt.release_plain: objects no other thread can reach): a retain of
 /// an object whose count is positive adds one, a release of one whose count is above one takes one; anything else (null,
 /// the last reference, an arena's member, an immortal object) is the call, which reads the count again and does what it
 /// always did. In the engine's baseline tier every call is a call: rt.retain and rt.release are the module's most
@@ -16,6 +17,7 @@ static class RcFastPaths
     /// <summary>A release of a count of -1 (immortal) is no call (IL2WASM_NO_RC_IMMORTAL=1: the call).</summary>
     static readonly bool s_immortal = Environment.GetEnvironmentVariable("IL2WASM_NO_RC_IMMORTAL") != "1";
     static readonly bool s_debug = Environment.GetEnvironmentVariable("IL2WASM_RC_FAST_DEBUG") == "1";
+    static readonly bool s_noPlain = Environment.GetEnvironmentVariable("IL2WASM_NO_RC_FAST_PLAIN") == "1";
     static readonly bool s_destroys = Environment.GetEnvironmentVariable("IL2WASM_RC_FAST_DESTROY") == "1";
     // (default "loops": the counts inside loops, of every function, with a release of the last reference written out as
     // rt.release does it; the optimizing tier's bench needs that much in loops that free, the self-hosted compiler no
@@ -41,14 +43,28 @@ static class RcFastPaths
         return null;
     }
 
+    /// <summary>The function rt.release_plain calls when the count was 1 (it stores the count less one, 0, first): the one
+    /// call of rt.destroy in its body, else null.</summary>
+    static WasmFunction? DestroyOfPlain(WasmFunction release)
+    {
+        WasmFunction? d = null;
+        foreach (var x in release.Body)
+            if (x.Op == Op.Call && x.Ref is WasmFunction g && g.Name == "rt.destroy") { if (d != null) return null; d = g; }
+        return d;
+    }
+
     public static void Run(WasmModule m, bool threads)
     {
-        if (s_off || threads) return;
-        var retain = m.Functions.FirstOrDefault(f => f.Name == "rt.retain" && !f.IsImport);
-        var release = m.Functions.FirstOrDefault(f => f.Name == "rt.release" && !f.IsImport);
+        if (s_off || threads && s_noPlain) return;
+        // (with threads, the counts of objects no other thread can reach, rt.retain_plain and rt.release_plain: the same
+        // plain word as rt.retain's and rt.release's without threads, and the same answer for each count it handles here:
+        // above the bound changed in place, 1 released as rt.release_plain does, by storing 0 and destroying, -1 left;
+        // the rest is the call. The shared counts, atomic, stay calls. IL2WASM_NO_RC_FAST_PLAIN=1: none with threads)
+        var retain = m.Functions.FirstOrDefault(f => f.Name == (threads ? "rt.retain_plain" : "rt.retain") && !f.IsImport);
+        var release = m.Functions.FirstOrDefault(f => f.Name == (threads ? "rt.release_plain" : "rt.release") && !f.IsImport);
         if (retain == null || release == null) return;
         // (what rt.release calls for the last reference, when it is that shape: its count word set to 0, then this)
-        WasmFunction? destroy = s_loopsOnly ? DestroyOf(release) : null;
+        WasmFunction? destroy = s_loopsOnly ? threads ? DestroyOfPlain(release) : DestroyOf(release) : null;
         var fns = m.Functions.Where(f => !f.IsImport).ToList();
         var hot = s_everywhere || s_loopsOnly ? fns.ToHashSet() : NullChecks.CalledFromLoops(fns, s_depth);
         // (each function by itself: on several threads, WasmModule.EachFunction)

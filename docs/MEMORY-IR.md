@@ -139,8 +139,11 @@ of this body), `Static(k)`, or `Var(slot)` (an IL local held in the frame). `Ste
 entries, each `Field(f)` or `Elem(T)` (Lobster's prefix rule, R3). Four, not three: a field of an element of a list
 held in a field (`this._list._items[i].Tag`, tools/frames-threads' churn) is four steps, and at three it was a generic
 value, retained and released around its one use; in a threaded build that pair is atomic when the field's objects
-may be shared (strings, 6.3), 97% of the churn's count operations and 2.7x its frame time. Longer paths cost no
-compile time measured (the frames-threads program: 18 s either way); six gained nothing over four.
+may be shared (strings, 6.3), 97% of the churn's count operations and 2.7x its frame time. The fourth step is taken
+only for a value that holds no counted reference (a string, an array of non-references, a sealed class with no
+reference fields: `Borrows.LeafOnlySteps`, `HoldsNoCounts`): nothing is read out of it and it is no part or group
+member. A four-step borrow of a list of parts lost its owner's hold (t287); self-derived loop chains and borrowed
+returns stay at three. Longer paths cost no compile time measured (the frames-threads program: 18 s either way).
 
 - A value from a longer path, or from anything that is not a path, is a **generic** value and is always `Owned`.
   Lobster's generic borrow is unsound.
@@ -687,6 +690,11 @@ Not implemented (2.4).
 - **Late functions.** A function lowering imports after the analysis is outside its call graph, so in a threaded build
   everything it does is treated as shared: static accesses, `Interlocked` targets, counts (`FunctionLowering.LateMethod`;
   `IL2WASM_NO_LATE_SHARED=1`). The runtime's own statics are always shared.
+
+- **Single-thread optimizations on what is not shared.** The same fact keeps them in the threaded build: redundant
+  loads (`Memory/RedundantLoads.cs`) are merged for fields of objects no other thread can reach and statics no worker
+  touches (`IL2WASM_NO_LOCAL_REDUNDANT_LOADS=1`: none), and the plain counts get the inline fast paths of a build
+  without threads (`Wasm/RcFastPaths.cs` on rt.retain_plain and rt.release_plain; `IL2WASM_NO_RC_FAST_PLAIN=1`: none).
 
 ### 6.6 Lock elision and atomic accesses from the same fact
 

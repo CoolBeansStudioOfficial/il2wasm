@@ -449,6 +449,27 @@ sealed class Analyzer
         return _isolated[slot] = ok;
     }
 
+    /// <summary>Paths longer than this many steps (up to BorrowPath.MaxSteps) are taken only for a value that holds no counted
+    /// reference (HoldsNoCounts): a string read out of an element of a list in a field (`this._list._items[i].Tag`). Nothing
+    /// is read out of such a value and it is no part, list of parts or group member, so its borrow involves no protocol beyond
+    /// the two proofs. A four-step borrow of a list of parts lost its owner's hold (t287: the list was never counted, so
+    /// it took no hold on its owner when the root was let go).</summary>
+    const int LeafOnlySteps = 3;
+
+    /// <summary>Objects of the type hold no counted reference: a string, an array of non-references, a sealed class whose
+    /// fields (its bases' too) are not counted.</summary>
+    static bool HoldsNoCounts(TypeDesc? t)
+    {
+        if (t == null) return false;
+        if (t.IsString) return true;
+        if (t is ArrayType at) return !Kinds.Counted(at.ElementType);
+        if (t is not MetadataType mt || mt.IsValueType || !mt.IsSealed || mt.IsInterface) return false;
+        for (TypeDesc? c = mt; c != null && !c.IsObject; c = c.BaseType)
+            foreach (var f in c.GetFields())
+                if (!f.IsStatic && Kinds.Counted(f.FieldType)) return false;
+        return true;
+    }
+
     PInfo Step(Node n, Node baseNode, MemKey key, bool elem)
     {
         var b = Info(baseNode);
@@ -461,7 +482,7 @@ sealed class Analyzer
             {
                 var pg = b.G!.Find();
                 var p = pg.Path.Then(step);
-                if (p == null) return RootOf(n);
+                if (p == null || p.Steps.Length > LeafOnlySteps && !HoldsNoCounts(n.Type)) return RootOf(n);
                 if (pg.Strict)
                 {
                     // (read out of a value that is itself held only for a pure stretch: so is this one)
@@ -506,7 +527,7 @@ sealed class Analyzer
             switch (x.Kind)
             {
                 case PK.Trivial: break;
-                case PK.Self when x.Phi == p && x.SelfKeys!.Count <= BorrowPath.MaxSteps:
+                case PK.Self when x.Phi == p && x.SelfKeys!.Count <= LeafOnlySteps:
                     anySelf = true; selfKeys.AddRange(x.SelfKeys); chain.AddRange(x.Chain!);
                     break;
                 case PK.Member:
