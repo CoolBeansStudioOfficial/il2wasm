@@ -65,6 +65,16 @@ public sealed partial class IlCompiler
         return r;
     }
 
+    /// <summary>The class of the one object a static readonly field holds for the whole run: its type was preinitialized (the
+    /// object is the module's data, the constructor never runs) and no code writes the field (the round before's facts); or
+    /// null. Ir/GuardedDevirt's FixedStatics makes a call on it direct.</summary>
+    internal TypeDesc? FixedStaticObjectType(FieldDesc f)
+    {
+        if (!f.IsStatic || !f.IsInitOnly || f.IsThreadStatic || f.IsLiteral || f.HasRva || Facts.Previous is not { } prev || prev.Written(f)) return null;
+        if (Preinit(f.OwningType) is not { Ok: true, Statics: { } st } || !st.TryGetValue(f, out var v)) return null;
+        return v switch { PCls c => c.Type, _ => null };
+    }
+
     /// <summary>The objects of the type's statics: each one registered once for the module, its type constructed, its
     /// strings literals. Refused (the type stays lazy, for the rest of the compilation) when the module cannot hold
     /// them as data.</summary>

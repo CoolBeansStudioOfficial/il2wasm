@@ -35,8 +35,52 @@ static class GuardedDevirt
     /// <summary>The classes tested before the call that is the last case (the node itself: a copy of it elsewhere has no entry, and is the stub's call).</summary>
     public static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Node, TypeDesc[]> Tested = new();
 
-    public static void Run(Body body, ProgramSolution? sol)
+    /// <summary>IL2WASM_NO_STATIC_DEVIRT=1: a call on a fixed static's object stays a dispatch (FixedStatics).</summary>
+    static readonly bool s_noStaticDevirt = Environment.GetEnvironmentVariable("IL2WASM_NO_STATIC_DEVIRT") == "1";
+    public static int StaticSites;
+
+    /// <summary>A virtual or interface call whose receiver is the load of a static readonly field that holds one object fixed at
+    /// compile time (its type's initializer ran at compile time, the object is the module's data, nothing writes the field:
+    /// <paramref name="fixedStatic"/>, the compiler's answer) is a direct call of that object's class's method, as NativeAOT's
+    /// devirtualization of a known receiver (EqualityComparer&lt;T&gt;.Default.Equals for a known T). The call keeps its null check
+    /// (Ovf), so a field that held null would throw where the dispatch would. Unlike the guarded form this needs no test: the
+    /// object is one object, whatever a late import constructs.</summary>
+    static void FixedStatics(Body body, ProgramSolution sol, Func<FieldDesc, TypeDesc?> fixedStatic)
     {
+        foreach (var b in body.Blocks)
+            foreach (var n in b.Code)
+            {
+                if (n.Op != Opc.Call || (CallKind)n.Sub == CallKind.Direct || n.X is not MethodDesc m || n.A.Length == 0 || n.I != 0) continue;
+                var recv = n.A[0];
+                while (recv.Op is Opc.CastClass && recv.A.Length > 0) recv = recv.A[0];
+                var f = recv.Op == Opc.LdSFld ? recv.X as FieldDesc
+                    : recv.Op == Opc.Call && (CallKind)recv.Sub == CallKind.Direct && recv.A.Length == 0 && recv.X is MethodDesc g ? StaticGetterField(g) : null;
+                if (f == null || fixedStatic(f) is not { } t) continue;
+                if (t.IsValueType || t.IsCanonicalSubtype(CanonicalFormKind.Any) || m.HasInstantiation) continue;
+                if (sol.GuardImpl(t, m) is not { } impl || impl.IsAbstract || impl.HasInstantiation || impl.OwningType.IsInterface) continue;
+                // (the receiver is that object, never null: no null check, and the inliner may take a callee that does not read this)
+                n.X = impl; n.Sub = (byte)CallKind.Direct; n.Ovf = false; n.NonNullThis = true;
+                StaticSites++;
+                if (s_trace) Console.Error.WriteLine($"static devirt: {body.Method}: {m} on {f} -> {impl}");
+            }
+    }
+
+    /// <summary>The static field a parameterless static method returns and does nothing else with (its IL is `ldsfld f; ret`, a
+    /// property getter such as EqualityComparer&lt;T&gt;.Default), or null.</summary>
+    static FieldDesc? StaticGetterField(MethodDesc g)
+    {
+        if (!g.Signature.IsStatic || g.Signature.Length != 0 || g.HasInstantiation || g.GetTypicalMethodDefinition() is not Internal.TypeSystem.Ecma.EcmaMethod em) return null;
+        if (Internal.IL.EcmaMethodIL.Create(em) is not { } il) return null;
+        var bytes = il.GetILBytes();
+        if (bytes.Length != 6 || bytes[0] != 0x7E || bytes[5] != 0x2A) return null;
+        int token = BitConverter.ToInt32(bytes, 1);
+        var mil = g != em ? new Internal.IL.InstantiatedMethodIL(g, il) : (Internal.IL.MethodIL)il;
+        return mil.GetObject(token) is FieldDesc { IsStatic: true } sf ? sf : null;
+    }
+
+    public static void Run(Body body, ProgramSolution? sol, Func<FieldDesc, TypeDesc?>? fixedStatic = null)
+    {
+        if (sol != null && fixedStatic != null && !s_noStaticDevirt) FixedStatics(body, sol, fixedStatic);
         if (s_off || sol == null || !sol.Covers(body.Method)) return;
         int done = 0;
         // (the blocks in a loop of this body: a site there is guarded; elsewhere only where a second call merges in, unless IL2WASM_GUARDED_DEVIRT_ALL=1)
@@ -198,8 +242,106 @@ static class GuardedDevirt
     };
 
     /// <summary>b's code from k (the call) to kb (its partner, -1: none) goes into each arm with direct calls, and stays as it was as the last case.</summary>
+    /// <summary>IL2WASM_NO_CONST_ARMS=1: implementations that return a constant are direct calls in a chain like any.</summary>
+    static readonly bool s_noConstArms = Environment.GetEnvironmentVariable("IL2WASM_NO_CONST_ARMS") == "1";
+    public static int ConstArmSites;
+
+    /// <summary>The constant a method returns and does nothing else (its IL is one ldc.i4 or ldc.i8, then ret: `public override int
+    /// Sides => 4`), or null.</summary>
+    static long? ConstantReturn(MethodDesc m)
+    {
+        if (m.GetTypicalMethodDefinition() is not Internal.TypeSystem.Ecma.EcmaMethod em || em.IsNoInlining || em.IsSynchronized) return null;
+        if (Internal.IL.EcmaMethodIL.Create(em) is not { } il) return null;
+        var b = il.GetILBytes();
+        if (b.Length == 0 || b[^1] != 0x2A) return null;
+        int n = b.Length - 1;
+        long? v = (n, b[0]) switch
+        {
+            (1, >= 0x15 and <= 0x1E) => b[0] - 0x16,           // ldc.i4.m1 .. ldc.i4.8
+            (2, 0x1F) => (sbyte)b[1],                          // ldc.i4.s
+            (5, 0x20) => BitConverter.ToInt32(b, 1),           // ldc.i4
+            (9, 0x21) => BitConverter.ToInt64(b, 1),           // ldc.i8
+            _ => null,
+        };
+        return v;
+    }
+
+    /// <summary>The call's every class runs a method that returns a constant (and nothing else): the value is then a select over the exact
+    /// tests, with no branch for the processor to guess, as LLVM makes NativeAOT's devirtualized call; a null receiver or a class not
+    /// tested (a late import) takes the call as it was. Only a call of nothing but a number back (no partner merged).</summary>
+    static Block? ConstArms(Body body, Block b, int k, IReadOnlyList<(TypeDesc Type, MethodDesc Impl)> targets)
+    {
+        var call = b.Code[k];
+        if (s_noConstArms || call.Kind is not (VK.I32 or VK.I64) || !UsedValue(body, call)) return null;
+        var values = new long[targets.Count];
+        for (int i = 0; i < targets.Count; i++)
+        {
+            if (ConstantReturn(targets[i].Impl) is not { } cv) return null;
+            values[i] = call.Kind == VK.I32 ? (int)cv : cv;
+        }
+        var recv = call.A[0];
+        Node New(Opc op, VK kind, Block at, params Node[] a) => new() { Op = op, Kind = kind, SType = kind == VK.I64 ? StackType.Int64 : kind == VK.I32 ? StackType.Int32 : StackType.None, A = a, Block = at, Id = body.NextId(), ILOffset = call.ILOffset, Inl = call.Inl };
+        var join = NewBlock(body, b);
+        var tail = b.Code.GetRange(k + 1, b.Code.Count - k - 1);
+        b.Code.RemoveRange(k, b.Code.Count - k);
+        foreach (var x in tail) { x.Block = join; join.Code.Add(x); }
+        foreach (var s in b.Succs) { for (int i = 0; i < s.Preds.Count; i++) if (s.Preds[i] == b) s.Preds[i] = join; join.Succs.Add(s); }
+        b.Succs.Clear();
+        var sel = NewBlock(body, b);
+        var fall = NewBlock(body, b);
+        var lnull = New(Opc.LdNull, VK.Ref, b); lnull.SType = StackType.ObjRef;
+        var nonNull = New(Opc.Cmp, VK.I32, b, recv, lnull); nonNull.Sub = (byte)CmpOp.Ne;
+        b.Code.Add(lnull); b.Code.Add(nonNull); b.Code.Add(New(Opc.BrIf, VK.Void, b, nonNull));
+        Link(b, sel); Link(b, fall);
+        // (the tests, their union, and the value: the last class's constant unless an earlier test holds)
+        var tests = new Node[targets.Count];
+        for (int i = 0; i < targets.Count; i++) { tests[i] = New(Opc.TypeIs, VK.I32, sel, recv); tests[i].X = targets[i].Type; tests[i].I = 1; sel.Code.Add(tests[i]); }
+        Node any = tests[0];
+        for (int i = 1; i < tests.Length; i++) { var or = New(Opc.Bin, VK.I32, sel, any, tests[i]); or.Sub = (byte)BinOp.Or; sel.Code.Add(or); any = or; }
+        Node Const(long v) { var c = New(Opc.Const, call.Kind, sel); c.I = v; sel.Code.Add(c); return c; }
+        Node value = Const(values[^1]);
+        for (int i = targets.Count - 2; i >= 0; i--)
+        {
+            var s = New(Opc.Select, call.Kind, sel, tests[i], Const(values[i]), value);
+            s.Type = call.Type;
+            sel.Code.Add(s); value = s;
+        }
+        sel.Code.Add(New(Opc.BrIf, VK.Void, sel, any));
+        Link(sel, join); Link(sel, fall);
+        // the call as it was: null, or a class not tested
+        Tested.AddOrUpdate(call, targets.Select(t => t.Type).ToArray());
+        call.Block = fall; fall.Code.Add(call);
+        fall.Code.Add(New(Opc.Br, VK.Void, fall));
+        Link(fall, join);
+        var phi = new Node { Op = Opc.Phi, Kind = call.Kind, SType = call.SType, Type = call.Type, A = [value, call], Block = join, Id = body.NextId(), ILOffset = call.ILOffset };
+        join.Phis.Add(phi);
+        var phiSet = new HashSet<Node> { phi };
+        var map = new Dictionary<Node, Node> { [call] = phi };
+        foreach (var blk in body.Blocks)
+        {
+            if (blk == fall) continue;
+            foreach (var x in blk.Phis) if (!phiSet.Contains(x)) Rewire(x, map);
+            foreach (var x in blk.Code) Rewire(x, map);
+        }
+        int at = body.Blocks.IndexOf(b) + 1;
+        foreach (var x in new[] { sel, fall, join }) { body.Blocks.Remove(x); body.Blocks.Insert(at++, x); }
+        ConstArmSites++;
+        return join;
+    }
+
+    static bool UsedValue(Body body, Node v)
+    {
+        foreach (var blk in body.Blocks)
+        {
+            foreach (var x in blk.Phis) if (Array.IndexOf(x.A, v) >= 0) return true;
+            foreach (var x in blk.Code) if (Array.IndexOf(x.A, v) >= 0) return true;
+        }
+        return false;
+    }
+
     static Block Rewrite(Body body, ProgramSolution sol, Block b, int k, int kb, IReadOnlyList<(TypeDesc Type, MethodDesc Impl)> targets)
     {
+        if (kb < 0 && ConstArms(body, b, k, targets) is { } cj) return cj;
         var call = b.Code[k];
         var recv = call.A[0];
         int last = kb >= 0 ? kb : k;

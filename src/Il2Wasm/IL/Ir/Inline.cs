@@ -323,7 +323,7 @@ public static class Inline
             else if (call.A[i].Kind != args[i].Kind) return false;
         }
         bool refThis = args.Length > 0 && !p.Body.Method.Signature.IsStatic && args[0].Kind == VK.Ref;
-        if (refThis && call.Ovf && !knownNonNull && !p.FirstEffectDerefsThis && !s_nullBreak) return false;
+        if (refThis && call.Ovf && !knownNonNull && !p.FirstEffectDerefsThis && !s_nullBreak && (s_noNullSplit || NullThrower(p.Body.Method) == null)) return false;
         if (p.Hidden && !s_noHidden) return true;
         // (with inline frames (Node.Inl) a trace taken inside the inlined body shows the callee's frame where the call
         // was, as a call would; without them, a callee that may throw is not inlined)
@@ -333,6 +333,33 @@ public static class Inline
         if (p.DerefsThis && !(knownNonNull || call.Ovf) && !s_traceBreak) return false;
         return true;
     }
+
+    /// <summary>IL2WASM_NO_NULL_SPLIT=1: a callvirt whose receiver may be null and whose callee does not first read `this` is not inlined, as
+    /// before.</summary>
+    static readonly bool s_noNullSplit = Environment.GetEnvironmentVariable("IL2WASM_NO_NULL_SPLIT") == "1";
+
+    /// <summary>The runtime's throw of a NullReferenceException (Il2Wasm.Runtime.ThrowHelpers.NullReference, what lowering's own null
+    /// checks call), or null.</summary>
+    static MethodDesc? NullThrower(MethodDesc any)
+    {
+        if (s_nullThrower is { } known && known.Context == any.Context) return known;
+        MethodDesc? m = null;
+        try { m = (any.Context.SystemModule.GetType("Il2Wasm.Runtime"u8, "ThrowHelpers"u8, throwIfNotFound: false) as MetadataType)?.GetMethod("NullReference"u8, null); }
+        catch (TypeSystemException) { }
+        if (m == null || !m.Signature.IsStatic || m.Signature.Length != 0 || !m.Signature.ReturnType.IsVoid) return null;
+        return s_nullThrower = m;
+    }
+    static MethodDesc? s_nullThrower;
+
+    /// <summary>Sites inlined behind an explicit null test of the receiver.</summary>
+    public static int NullSplits;
+
+    /// <summary>A callvirt inlined where its receiver may be null and the callee's first effect is not a read of `this`: .NET throws at the
+    /// call, before the callee runs, so the call's block tests the receiver and throws there (a direct call of the runtime's throw, then
+    /// unreachable: no return into the caller's loop), as NativeAOT's inliner leaves an explicit null check.</summary>
+    static bool NeedsNullSplit(Node call, Proto p) =>
+        !s_nullBreak && call.Ovf && call.A.Length > 0 && call.A[0].Kind == VK.Ref && !p.Body.Method.Signature.IsStatic && p.Body.Args.Length > 0 && p.Body.Args[0].Kind == VK.Ref
+        && !IsKnownNonNull(call.A[0]) && !call.NonNullThis && !p.FirstEffectDerefsThis;
 
     /// <summary>Ownership.IsAddressOf's methods: an int result that keeps its object as an address does.</summary>
     static bool IsAddressOf(MethodDesc m) => m.OwningType is MetadataType t && t.GetName() == "Rt" && t.GetNamespace() == "Il2Wasm.Runtime"
@@ -436,21 +463,45 @@ public static class Inline
     {
         if (b.Regions.Count > 1 || b.UsesLocAlloc || b.FiltersOnePass) return false;
         if (b.Vars.Count == 0) return true;
-        if (s_noStructs) return false;
+        bool anyStruct = false;
         for (int i = 0; i < b.Vars.Count; i++)
         {
             var v = b.Vars[i];
-            if (v.ArgIndex < 0 || v.Kind != VK.Struct || Kinds.Counted(v.Type)) return false;
+            if (ScalarArgCopy(b, i)) continue;
+            if (s_noStructs || v.ArgIndex < 0 || v.Kind != VK.Struct || Kinds.Counted(v.Type)) return false;
+            anyStruct = true;
         }
-        // (each use of a variable: read whole, or its address the base of an ldfld and nothing else)
+        if (!anyStruct) return true;
+        // (each use of a struct argument's variable: read whole, or its address the base of an ldfld and nothing else)
         foreach (var x in b.Blocks)
             foreach (var n in x.Phis.Concat(x.Code))
             {
-                if (n.Op == Opc.VarSt) return false;
+                if (n.Op == Opc.VarSt && b.Vars[(int)n.I].ArgIndex >= 0) return false;
                 for (int k = 0; k < n.A.Length; k++)
-                    if (n.A[k].Op == Opc.LocA && !(n.Op == Opc.LdFld && k == 0) && !(s_structsBreak && n.Op is Opc.StFld or Opc.LdFldA && k == 0)) return false;
+                    if (n.A[k].Op == Opc.LocA && b.Vars[(int)n.A[k].I].ArgIndex >= 0 && !(n.Op == Opc.LdFld && k == 0) && !(s_structsBreak && n.Op is Opc.StFld or Opc.LdFldA && k == 0)) return false;
             }
         return true;
+    }
+
+    /// <summary>IL2WASM_NO_INLINE_ARG_COPIES=1: a callee with a number argument whose address it takes is not inlined, as before.</summary>
+    static readonly bool s_noArgCopies = Environment.GetEnvironmentVariable("IL2WASM_NO_INLINE_ARG_COPIES") == "1";
+
+    /// <summary>A number argument whose address the callee takes (`x.Equals(y)` on an int parameter of GenericEqualityComparer&lt;int&gt;.Equals,
+    /// `obj.GetHashCode()`): the importer copies it into a variable at the entry, and the entry's store is the first thing that names
+    /// the variable. Spliced, the variable becomes one of the caller's own (Splice), set at each inlined entry as the call set it, so
+    /// the callee's zero-initialized locals are not needed.</summary>
+    static bool ScalarArgCopy(Body b, int slot)
+    {
+        if (s_noArgCopies) return false;
+        var v = b.Vars[slot];
+        if (v.ArgIndex >= 0 || v.Kind is not (VK.I32 or VK.I64 or VK.F32 or VK.F64) || Kinds.Counted(v.Type)) return false;
+        foreach (var n in b.Blocks[0].Code)
+        {
+            if (n.Op == Opc.VarSt && (int)n.I == slot) return n.A.Length == 1 && n.A[0].Op == Opc.Arg;
+            if (n.Op is Opc.VarLd or Opc.LocA && (int)n.I == slot) return false;
+            foreach (var a in n.A) if (a.Op is Opc.VarLd or Opc.LocA && (int)a.I == slot) return false;
+        }
+        return false;
     }
 
     /// <summary>The struct arguments' variables read in the callee's copy: the caller's values (VarLd and LocA of
@@ -579,6 +630,14 @@ public static class Inline
         for (int i = 0; i < cb.Args.Length; i++) subst[cb.Args[i]] = call.A[i];
         var gone = new HashSet<Node>();
         StructArgs(cb, call, subst, gone);
+        // (a number argument's copy, Shaped's ScalarArgCopy: a variable of the caller's own, one per site)
+        Dictionary<int, int>? slots = null;
+        for (int i = 0; i < cb.Vars.Count; i++)
+            if (cb.Vars[i].ArgIndex < 0)
+            {
+                (slots ??= [])[i] = body.Vars.Count;
+                body.Vars.Add(new Var { Kind = cb.Vars[i].Kind, Type = cb.Vars[i].Type, InFrame = cb.Vars[i].InFrame });
+            }
         var rets = new List<(Block, Node?)>();
         // (the callee's frame, inside the call's own; the callee's nodes keep their IL offsets, in the callee)
         // (a callee that cannot throw by itself, whose only fault is a null this of a callvirt: .NET's JIT has inlined it, so a trace names the caller; it gets no frame)
@@ -591,6 +650,7 @@ public static class Inline
             foreach (var n in x.Phis.Concat(x.Code))
             {
                 n.Id = body.NextId();
+                if (slots != null && n.Op is Opc.VarLd or Opc.VarSt or Opc.LocA && slots.TryGetValue((int)n.I, out int ns)) n.I = ns;
                 if (frame == null) { n.ILOffset = call.ILOffset; n.Inl = call.Inl; }
                 else if (n.ILOffset >= 0) n.Inl = InlineFrame.Rebase(n.Inl, frame);
                 for (int k = 0; k < n.A.Length; k++) if (subst.TryGetValue(n.A[k], out var r)) n.A[k] = r;
@@ -615,8 +675,25 @@ public static class Inline
             }
         // the call's block branches into the callee's entry
         var entry = cb.Blocks[0];
-        blk.Code.Add(new Node { Op = Opc.Br, Kind = VK.Void, Block = blk, Id = body.NextId(), ILOffset = call.ILOffset, Inl = call.Inl });
-        blk.Succs.Add(entry); entry.Preds.Add(blk);
+        if (NeedsNullSplit(call, p) && NullThrower(p.Body.Method) is { } thrower)
+        {
+            // (a receiver that may be null: tested here, the throw in a block of its own, as the call itself would have thrown)
+            Node New(Opc op, VK k, StackType stk, Block at, params Node[] a) => new Node { Op = op, Kind = k, SType = stk, A = a, Block = at, Id = body.NextId(), ILOffset = call.ILOffset, Inl = call.Inl };
+            var lnull = New(Opc.LdNull, VK.Ref, StackType.ObjRef, blk);
+            var ne = New(Opc.Cmp, VK.I32, StackType.Int32, blk, call.A[0], lnull); ne.Sub = (byte)CmpOp.Ne;
+            blk.Code.AddRange([lnull, ne, New(Opc.BrIf, VK.Void, StackType.None, blk, ne)]);
+            var nb = NewBlock(body, region);
+            var th = New(Opc.Call, VK.Void, StackType.None, nb); th.X = thrower; th.Sub = (byte)CallKind.Direct;
+            nb.Code.AddRange([th, New(Opc.Unreachable, VK.Void, StackType.None, nb)]);
+            blk.Succs.Add(entry); entry.Preds.Add(blk);
+            blk.Succs.Add(nb); nb.Preds.Add(blk);
+            System.Threading.Interlocked.Increment(ref NullSplits);
+        }
+        else
+        {
+            blk.Code.Add(new Node { Op = Opc.Br, Kind = VK.Void, Block = blk, Id = body.NextId(), ILOffset = call.ILOffset, Inl = call.Inl });
+            blk.Succs.Add(entry); entry.Preds.Add(blk);
+        }
         touched.Add(blk);
         foreach (var (rb, _) in rets) touched.Add(rb);
         // the result: the one returned value, or a phi of them

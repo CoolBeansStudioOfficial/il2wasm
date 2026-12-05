@@ -264,6 +264,38 @@ internal sealed class Interp
                 return true;
             }
         }
+        if (ns == "Il2Wasm.Runtime" && tn == "Generics" && m.HasInstantiation && !m.Instantiation[0].ContainsSignatureVariables())
+        {
+            // (the tests lowering folds to constants, and New: `new Open<T>()`, as IlCompiler's intrinsic cases make them)
+            var t = m.Instantiation[0];
+            MetadataType? Named() => a.Length == 1 && a[0] is PStr ps && ps.S.LastIndexOf('.') is > 0 and var dot
+                ? m.Context.SystemModule.GetType(System.Text.Encoding.UTF8.GetBytes(ps.S[..dot]), System.Text.Encoding.UTF8.GetBytes(ps.S[(dot + 1)..]), throwIfNotFound: false) as MetadataType
+                : null;
+            switch (name)
+            {
+                case "IsNullable" when a.Length == 0: result = t.IsNullable ? 1 : 0; return true;
+                case "IsEnum" when a.Length == 0: result = t.IsEnum ? 1 : 0; return true;
+                case "Implements" when Named() is { } gi:
+                    result = t.CanCastTo(gi.MakeInstantiatedType(t)) ? 1 : 0;
+                    return true;
+                case "New" or "NewOfNullableArg" when Named() is { } gd:
+                {
+                    var targs = Enumerable.Range(0, m.Instantiation.Length).Select(i => m.Instantiation[i]).ToArray();
+                    if (name == "NewOfNullableArg") { if (!t.IsNullable) throw Fail("NewOfNullableArg of " + t); targs = [t.Instantiation[0]]; }
+                    if (targs.Length != gd.Instantiation.Length) throw Fail("Generics." + name + " arity");
+                    var made = (DefType)gd.MakeInstantiatedType(targs);
+                    var ctor = made.GetDefaultConstructor() ?? throw Fail("no default constructor " + made);
+                    if (made is not MetadataType mt || mt.IsAbstract || made.IsValueType) throw Fail("Generics.New of " + made);
+                    EnsureInitForCall(made);
+                    if (!_mgr.CanAllocate(mt, out var why)) throw Fail(why);
+                    var o = NewObject(mt);
+                    Invoke(ctor, [o]);
+                    result = o;
+                    return true;
+                }
+            }
+            return false;
+        }
         if (ns == "System" && tn == "Object" && name == "GetType" && a.Length == 1 && a[0] is PObj gto and not PTypeObj)
         {
             result = _mgr.TypeObject(ExactType(gto));
