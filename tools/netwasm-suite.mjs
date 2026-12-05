@@ -33,6 +33,7 @@
 //   --rid <rid>         the oracle's runtime identifier (default win-x86; win-x64 to compare 64-bit .NET; linux-x64 on
 //                       Linux, where the machine's own dotnet runs the cases)
 //   --timeout <s>       per process (default 120)
+//   --compile-timeout <s>  per il2wasm compile (default 600; the largest library cases take ~7 min on a desk, longer on a 4-core runner)
 //   --compile "<cmd>"   il2wasm's compile step ($IL2WASM_COMPILE), with {dll} {project} {casedir} {out} {mode} {stress} {checked}
 //                       ("dotnet-standin": no compiler, the .NET build stands in for the module, to prove the plumbing)
 //   --run "<cmd>"       how a module runs (default "node host/run.mjs {out}")
@@ -64,6 +65,7 @@ const par = +opt('--par', Math.max(1, Math.floor(cpus().length / 2)));
 const runs = +opt('--runs', 3);
 const rid = opt('--rid', 'win-x86');
 const timeoutMs = +opt('--timeout', 120) * 1000;
+const compileTimeoutMs = +opt('--compile-timeout', 600) * 1000;
 const filter = opt('--filter') ? new RegExp(opt('--filter')) : null;
 const compileCmd = opt('--compile', process.env.IL2WASM_COMPILE);
 // (the runner by its absolute path: a module runs in its case's directory, binDir, where host/run.mjs is not)
@@ -398,9 +400,10 @@ async function runIl2wasm(cases) {
     let compile = { code: 0, ms: 0, stderr: '', stdout: '' };
     if (!standin) {
       const words = template(compileCmd, vars);
-      compile = await run(words[0], words.slice(1), { cwd: root, timeout: Math.max(timeoutMs, 600_000) });
+      compile = await run(words[0], words.slice(1), { cwd: root, timeout: Math.max(timeoutMs, compileTimeoutMs) });
       if (compile.code !== 0 || !existsSync(out)) {
-        results[key] = { status: 'compile-fail', compiler: compileCmd, ms: compile.ms, detail: (compile.stdout + compile.stderr).slice(-3000) };
+        results[key] = { status: 'compile-fail', compiler: compileCmd, ms: compile.ms, detail: ((compile.stdout + compile.stderr).slice(-3000) + `
+(exit ${compile.code}${compile.timedOut ? `, timed out after ${Math.round(compile.ms / 1000)} s` : ''}, ${Math.round(compile.ms / 1000)} s)`) };
         return;
       }
     }
@@ -542,6 +545,8 @@ if (command === 'merge-oracle') {
     writeJson(join(work, 'oracle', f), mine);
   }
   console.log(`merge-oracle: ${added} records differ under ${as} (recorded), ${same} the same or unstable there, ${missing} without a record here`);
+  // (no record at all: the wrong directory, which once made every run compare against the oracle's own answer alone)
+  if (added + same + missing === 0) { console.error(`merge-oracle: no oracle records in ${from}`); process.exit(1); }
 } else {
   const t0 = Date.now();
   if (command === 'fetch' || command === 'all') await fetchCheckout();

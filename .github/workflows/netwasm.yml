@@ -72,8 +72,11 @@ jobs:
           node tools/netwasm-suite.mjs setup $C
           node tools/netwasm-suite.mjs build $C "${F[@]}"
           node tools/netwasm-suite.mjs oracle --oracle-here $C "${F[@]}"
-          node tools/netwasm-suite.mjs merge-oracle $C --from "$RUNNER_TEMP/linux-oracle" --as linux-x64
-          node tools/netwasm-suite.mjs run $C "${F[@]}" --modes "${{ inputs.modes }}" --compile "dotnet $CLI {dll} -o {out} --framework $FW {checked}" || true
+          # (the artifact keeps the work-<commit>/oracle/ directories: the upload's root is above the wildcard)
+          node tools/netwasm-suite.mjs merge-oracle $C --from "$(ls -d "$RUNNER_TEMP"/linux-oracle/work-*/oracle | head -1)" --as linux-x64
+          # (the compile timeout: the largest library cases, System.Runtime.Tests and the like, take over 10 minutes on a 4-core runner
+          # running two compiles at once; a timeout there is the runner, not a failure of the case)
+          node tools/netwasm-suite.mjs run $C "${F[@]}" --modes "${{ inputs.modes }}" --compile-timeout 1800 --compile "dotnet $CLI {dll} -o {out} --framework $FW {checked}" || true
           node tools/netwasm-suite.mjs report $C "${F[@]}" --modes "${{ inputs.modes }}" --show 9999 | tee "$RUNNER_TEMP/report-${{ matrix.shard }}.txt"
           cp "$RUNNER_TEMP"/nw/work-*/results.json "$RUNNER_TEMP/results-${{ matrix.shard }}.json" || true
       - uses: actions/upload-artifact@v4
