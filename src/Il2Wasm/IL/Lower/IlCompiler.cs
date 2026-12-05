@@ -566,6 +566,7 @@ public sealed partial class IlCompiler
         if (Environment.GetEnvironmentVariable("IL2WASM_IL_LIST_FUNCS") is { Length: > 0 } lf) System.IO.File.WriteAllLines(lf, _functions.Keys.Select(k => k.ToString()!).OrderBy(x => x, StringComparer.Ordinal));
         _lateClosed = true;
         GenerateLate();
+        EmitExactRanges(); // (the release ranges GenerateLate and lowering asked for: ReleaseRanges.cs)
         AddPluginSections();
         ReportPreinit();
         PhaseLog.Mark($"r{_round} generate late");
@@ -1620,6 +1621,7 @@ public sealed partial class IlCompiler
         }
         // the destroy function's callee
         Rt.Free = FunctionFor(CoreMethod("Il2Wasm.Runtime", "Rt", "FreeObject"));
+        RequestExactRangeParts(); // (the exact release ranges' free: ReleaseRanges.cs)
         // (the part protocol's calls the generated destroys make, asked for before the last compile: a call asked for later has no body)
         if (Parts)
         {
@@ -1780,12 +1782,17 @@ public sealed partial class IlCompiler
                     if (Kinds.Of(at.ElementType) == VK.Ref)
                     {
                         // the elements, first to last
+                        // (an exact element type: the range that destroys its objects in place, ReleaseRanges.cs)
+                        if (ExactRangeCandidate(at.ElementType)) { e.Get(0); e.I32(ArrayDataOffset(at)); e.Op(WOp.I32Add); e.Get(0); e.Load(WOp.I32Load, 12); e.Call(Rt.Range(at.ElementType, false)); }
+                        else
+                        {
                         e.Get(0); e.Load(WOp.I32Load, 12); e.Set(n); e.I32(0); e.Set(i);
                         var brk = e.Block(); var loop = e.Loop();
                         e.Get(i); e.Get(n); e.Op(WOp.I32GeU); e.BrIf(brk);
                         e.Get(0); e.Get(i); e.I32(2); e.Op(WOp.I32Shl); e.Op(WOp.I32Add); e.Load(WOp.I32Load, ArrayDataOffset(at)); e.Call(ReleaseOfHeldElements(at.ElementType));
                         e.Get(i); e.I32(1); e.Op(WOp.I32Add); e.Set(i); e.Br(loop);
                         e.End(); e.End();
+                        }
                     }
                     else if (Kinds.Counted(at.ElementType)) { e.Get(0); e.I32(ArrayDataOffset(at)); e.Op(WOp.I32Add); e.Get(0); e.Load(WOp.I32Load, 12); e.Call(Rt.Range(at.ElementType, false)); }
                     e.Get(0); e.Get(0); e.Load(WOp.I32Load, 12); e.I32(es); e.Op(WOp.I32Mul); e.I32(ArrayDataOffset(at) + (IlContext.CanonEnabled && (at.ElementType is CanonBaseType || IlContext.IsCanonStruct(at.ElementType)) ? 4 : 0)); e.Op(WOp.I32Add);
@@ -2222,7 +2229,22 @@ public sealed partial class IlCompiler
         }
 
         /// <summary>(addr, count): the counts of count elements of T from addr (nothing for a T without references).</summary>
-        public WasmFunction Range(TypeDesc t, bool retain) => Cached((retain ? "rt.retain_range " : "rt.release_range ") + t, FT([I, I], []), e =>
+        public WasmFunction Range(TypeDesc t, bool retain)
+        {
+            // (an exact element type: its body once the whole program is known, ReleaseRanges.cs)
+            if (!retain && c.ExactRangeCandidate(t))
+            {
+                string key = "rt.release_range " + t;
+                if (_cache.TryGetValue(key, out var lf)) return lf;
+                lf = M.AddFunction(key, FT([I, I], []));
+                _cache[key] = lf;
+                c.LateRange(lf, t);
+                return lf;
+            }
+            return RangeNow(t, retain);
+        }
+
+        WasmFunction RangeNow(TypeDesc t, bool retain) => Cached((retain ? "rt.retain_range " : "rt.release_range ") + t, FT([I, I], []), e =>
         {
             if (!Kinds.Counted(t)) return;
             int size = Kinds.SizeOf(t), i = e.AddLocal(I);

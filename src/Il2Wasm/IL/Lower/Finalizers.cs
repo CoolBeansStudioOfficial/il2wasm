@@ -57,7 +57,7 @@ public sealed partial class IlCompiler
     FieldDesc? _marksCount;
     /// <summary>ObjectMarks.OnDestroy(local 0), its result dropped, called only when some object has a mark (its own first test, ObjectMarks.s_count == 0,
     /// returns at once: a call for every object that dies, in a program that never marks one). IL2WASM_NO_INLINE_MARKS_CHECK=1: the call always.</summary>
-    void EmitOnDestroy(Emitter e)
+    void EmitOnDestroy(Emitter e, int obj = 0)
     {
         if (!s_noInlineMarksCheck)
         {
@@ -65,7 +65,7 @@ public sealed partial class IlCompiler
             _marksCount ??= t.GetFields().FirstOrDefault(f => f.IsStatic && f.GetName() == "s_count");
         }
         if (_marksCount != null && !s_noInlineMarksCheck) { EmitStaticAddr(e, _marksCount); e.Load(WOp.I32Load); e.If(); }
-        e.Get(0); e.Call(FunctionFor(_onDestroy!)); e.Op(WOp.Drop);
+        e.Get(obj); e.Call(FunctionFor(_onDestroy!)); e.Op(WOp.Drop);
         if (_marksCount != null && !s_noInlineMarksCheck) e.End();
     }
     static readonly bool s_noInlineMarksCheck = System.Environment.GetEnvironmentVariable("IL2WASM_NO_INLINE_MARKS_CHECK") == "1";
