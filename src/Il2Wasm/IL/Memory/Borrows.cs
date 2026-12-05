@@ -75,6 +75,8 @@ public static class Borrows
     internal static readonly bool NoStrictBorrows = Env("IL2WASM_NO_STRICT_BORROWS");
     /// <summary>IL2WASM_NO_STRICT_VARS=1: a reference read out of a variable whose address is taken is counted, as before.</summary>
     internal static readonly bool NoStrictVars = Env("IL2WASM_NO_STRICT_VARS");
+    /// <summary>IL2WASM_NO_STRICT_NUMBER_STORES=1: any store between a strict group's load and its last use breaks it, as before.</summary>
+    internal static readonly bool NoStrictNumberStores = Env("IL2WASM_NO_STRICT_NUMBER_STORES");
     /// <summary>IL2WASM_NO_RAW_BLOCK_EFFECTS=1: a byte block move (SpanHelpers.Memmove, memset) is Wild again, whatever it writes over.</summary>
     internal static readonly bool NoRawBlock = Env("IL2WASM_NO_RAW_BLOCK_EFFECTS");
     internal static readonly bool NoReturnMods = Env("IL2WASM_NO_RETURN_MODS");
@@ -669,7 +671,10 @@ sealed class Analyzer
                 {
                     var sn = b.Code[i];
                     if (sn.Op is Opc.Call or Opc.NewObj or Opc.CallI or Opc.StFld or Opc.StSFld or Opc.StElem or Opc.StInd or Opc.InitObj or Opc.CpBlk or Opc.InitBlk or Opc.Intrinsic or Opc.VarSt or Opc.Release or Opc.Retain or Opc.Throw or Opc.Rethrow or Opc.LocAlloc or Opc.InitArray)
-                    { Fail(g, Borrows.Stat.FlipStore, new BorrowEvidence(KeySet.All, false, false)); return; }
+                    {
+                        if (UncountedStore(sn)) continue;
+                        Fail(g, Borrows.Stat.FlipStore, new BorrowEvidence(KeySet.All, false, false)); return;
+                    }
                 }
             }
             g.Holds = true; g.Evidence = BorrowEvidence.None;
@@ -813,6 +818,25 @@ sealed class Analyzer
         // the old value's release (a counted slot)
         if (oldType != null && Kinds.Counted(oldType) && Release(g, alias, oldType)) return true;
         return false;
+    }
+
+    /// <summary>A store of a value that holds no counted reference (a number, a struct of numbers: `_index++`, `_current = new
+    /// KeyValuePair&lt;int, int&gt;(...)` in Dictionary's Enumerator.MoveNext) into an instance field, an array element or a ref of
+    /// that type, between a strict group's load and its last use: it overwrites no reference, so it releases nothing and changes no
+    /// slot the group's path reads (a reference and a number never share a location: .NET refuses a layout that overlaps them). A
+    /// static field store is left out (it may run a static constructor), as are variables and block operations.
+    /// IL2WASM_NO_STRICT_NUMBER_STORES=1: any store breaks a strict group, as before.</summary>
+    static bool UncountedStore(Node n)
+    {
+        if (Borrows.NoStrictNumberStores) return false;
+        TypeDesc? t = n.Op switch
+        {
+            Opc.StFld when n.X is FieldDesc { IsStatic: false } f => f.FieldType,
+            Opc.StElem when n.A.Length > 2 && n.A[0].Type is ArrayType { IsSzArray: true } at => at.ElementType,
+            Opc.StInd or Opc.InitObj => n.X as TypeDesc,
+            _ => null,
+        };
+        return t != null && !t.IsGenericParameter && !t.IsCanonicalSubtype(CanonicalFormKind.Any) && !Kinds.Counted(t);
     }
 
     /// <summary>A self-store stores the borrowed value itself (MEMORY-IR 4.6): a member that is a load, or a cast of one. Then no value of the
