@@ -33,7 +33,8 @@ static class BorrowChecks
             public static object AcrossCall(Node n) { var v = n.Val; Clobber(n); Use(v); return v; }
             public static object AcrossStore(Node n, object w) { var v = n.Val; n.Val = w; Use(v); return null; }
             public static object Nested(Node n) { var v = n.Next.Next.Val; Use(v); return v; }
-            public static object TooLong(Node n) { var v = n.Next.Next.Next.Val; Use(v); return v; }
+            public static object Four(Node n) { var v = n.Next.Next.Next.Val; Use(v); return v; }
+            public static object TooLong(Node n) { var v = n.Next.Next.Next.Next.Val; Use(v); return v; }
             public static int Loop(Node h) { int c = 0; for (var n = h; n != null; n = n.Next) { Use(n.Val); c++; } return c; }
             public static int LoopFromField(Node h) { int c = 0; for (var n = h.Next; n != null; n = n.Next) { Use(n.Val); c++; } return c; }
             public static int LoopWrite(Node h) { int c = 0; for (var n = h; n != null; n = n.Next) { n.Val = null; Use(n); c++; } return c; }
@@ -58,7 +59,7 @@ static class BorrowChecks
             public static void Main()
             {
                 var n = new Node("r"); n.Next = n; var a = new object[2]; Act act = () => { };
-                B.Field(n); B.AcrossCall(n); B.AcrossStore(n, "w"); B.Nested(n); B.TooLong(n); B.Loop(n); B.LoopFromField(n); B.LoopWrite(n);
+                B.Field(n); B.AcrossCall(n); B.AcrossStore(n, "w"); B.Nested(n); B.Four(n); B.TooLong(n); B.Loop(n); B.LoopFromField(n); B.LoopWrite(n);
                 B.ReadOnly(n, act); B.Wild(n, act); B.Static(); B.StaticStore("x"); B.SelfStore(n, n); B.ReinterpretInBody("y"); B.ReinterpretViaCall("z"); B.Elem(a); B.ElemCovariant(a, new string[2], "s");
                 B.RootDies(); B.RootLives(); B.Cast(n);
             }
@@ -110,7 +111,8 @@ static class BorrowChecks
             c.True("a call that writes the field: the borrow flips", AnyFlipped("AcrossCall"));
             c.True("the body's own store to the field: flips (IL2WASM_SPEC_BORROWS_BREAK breaks this)", AnyFlipped("AcrossStore"));
             c.True("n.Next.Next.Val (3 steps): borrowed", AllBorrowed("Nested"));
-            c.True("four steps: generic, Owned without a path", Loads("TooLong").Any(x => x.Own.Kind == OwnKind.Owned && !x.Flipped));
+            c.True("n.Next.Next.Next.Val (4 steps, BorrowPath.MaxSteps): borrowed", AllBorrowed("Four"));
+            c.True("five steps: generic, Owned without a path", Loads("TooLong").Any(x => x.Own.Kind == OwnKind.Owned && !x.Flipped));
             c.True("a loop over n = n.Next: the phi is borrowed (IL2WASM_NO_LOCAL_BORROWS turns it off)", AllBorrowed("Loop", Opc.Phi));
             c.True("the loop's reads of n.Next and n.Val: borrowed", AllBorrowed("Loop"));
             c.True("a loop from a field (h.Next): the phi is borrowed", AllBorrowed("LoopFromField", Opc.Phi));

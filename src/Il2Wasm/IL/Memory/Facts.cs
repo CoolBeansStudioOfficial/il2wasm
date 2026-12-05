@@ -246,7 +246,12 @@ public readonly record struct PathStep(int Key, bool Elem);
 /// prefix rule). A longer path, or a value that comes from no path, is generic: null here, always Owned.</summary>
 public sealed class BorrowPath : IEquatable<BorrowPath>
 {
-    public const int MaxSteps = 4;
+    /// <summary>4 without threads (a list held by an instance field read element by element: this.list._items[i].Field),
+    /// 3 in a threaded build: there t287_part_list_hold_threads printed its trees' paths without their roots with four
+    /// (the element's Up field read through a foreach's enumerator, e._list._items[i].Parent, borrowed; not yet
+    /// understood, the build without threads, c212, is right). IL2WASM_BORROW_STEPS=n: n in either.</summary>
+    public static int MaxSteps => s_steps > 0 ? s_steps : Ir.Constants.Threads ? 3 : 4;
+    static readonly int s_steps = int.TryParse(Environment.GetEnvironmentVariable("IL2WASM_BORROW_STEPS"), out var ms) && ms > 0 ? ms : 0;
     public readonly RootKind Root;
     /// <summary>Arg: the parameter index; Val: the Node.Id; Static: the key id; Var: the variable's index.</summary>
     public readonly int Index;
