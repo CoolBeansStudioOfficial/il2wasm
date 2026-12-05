@@ -417,6 +417,12 @@ internal sealed class WasmModule
             if (Environment.GetEnvironmentVariable("IL2WASM_NO_NORETURN") != "1") NoReturn.Run(Functions);
             // (the calls of a count's other path, outside the loop that counts: ColdExits.cs)
             EachFunction(f => ColdExits.Run(f));
+            // (the branches and blocks the lowering's shapes leave, for size: Branches.cs)
+            EachFunction(f => Branches.Run(f));
+            // (releases of a local that holds zero there, and the zeros stored for them: Locals.Nulls.cs)
+            Locals.MayThrow = ComputeMayThrow();
+            try { EachFunction(f => { if (Locals.NullReleases(f)) Locals.Run(f); }); }
+            finally { Locals.MayThrow = null; }
             Step("float stores, no return");
             if (!s_noMerge) MergeIdenticalBodies();
             foreach (var f in Functions) ResolveForwards(f);
