@@ -45,6 +45,14 @@ The bar is that every NetWasm case passes, apart from timing the spec allows. Op
    - Compile timeouts on the ComponentModel, Runtime and Text.Json library cases.
    - ImageSharp's WebP output: check it against 64-bit .NET.
    - Cases that need native libraries.
+   - Of the ten cases that failed on run 47547757431, eight pass after work/nw-corpus, against both the win-x86 and
+     the linux-x64 oracle. The other two:
+     - HttpModernSurface [7]: ZstandardCompressedContent needs libzstd as a wasm side module, built on the Brotli
+       side-module work (`claude/nw-sidemodule`).
+     - RuntimeHelpersCompilerContracts [3]: `RuntimeFeature.IsDynamicCodeSupported` is false here, as in NativeAOT,
+       while JIT .NET says true. This needs an owner decision; no compiler fix would match it.
+     - Also, FormattedClassAndStringStructureMarshalling's ANSI text follows Unix (UTF-8). Windows' answer (code
+       page 1252, VARIANT, SAFEARRAY) is not modelled.
 
    `node tools/netwasm-triage.mjs` sorts the failures of the last run.
 2. **Port the rest of tests/Conformance** into the IL tests. 208 of 233 programs are not ported yet (see
