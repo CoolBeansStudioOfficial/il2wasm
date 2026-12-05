@@ -96,7 +96,9 @@ function runOnce(cmd, args, { cwd, env, timeout = timeoutMs, input } = {}) {
   return new Promise((done) => {
     const t0 = Date.now();
     if (process.env.NW_TRACE) console.error('spawn', cmd, args.join(' ').slice(0, 200), 'cwd', cwd);
-    const p = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, windowsHide: true });
+    const e = { ...process.env, ...env };
+    for (const k of Object.keys(e)) if (e[k] === undefined) delete e[k];   // undefined in env: unset it
+    const p = spawn(cmd, args, { cwd, env: e, windowsHide: true });
     const out = [], err = [];
     let timedOut = false, pipeError = false;
     const timer = setTimeout(() => { timedOut = true; killTree(p.pid); }, timeout);
@@ -266,7 +268,9 @@ async function assembleRuntime() {
   console.log(`oracle runtime: ${dotnetRoot} (${version})`);
 }
 
-const oracleEnv = () => systemDotnet ? { DOTNET_CLI_TELEMETRY_OPTOUT: '1' } : ({
+// The oracle runs without the caller's heap cap: a cap sized for the compiler does not fit a 32-bit (win-x86) runtime.
+const oracleEnv = () => systemDotnet ? { DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_GCHeapHardLimit: undefined } : ({
+  DOTNET_GCHeapHardLimit: undefined,
   [`DOTNET_ROOT_${rid.split('-')[1].toUpperCase()}`]: dotnetRoot,
   ...(rid === 'win-x86' ? { 'DOTNET_ROOT(x86)': dotnetRoot } : {}),
   DOTNET_CLI_TELEMETRY_OPTOUT: '1',

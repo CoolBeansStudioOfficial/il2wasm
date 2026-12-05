@@ -1,0 +1,57 @@
+# A few IL test programs on a runner, for an agent or a person without a local build: the test runner's own prefixes
+# (f223, t035, c127, r01 ...), each run under .NET and through il2wasm, outputs compared and the heap checked at exit.
+#   gh workflow run probe.yml --ref work/<task> -f programs="f223 t035" [-f checked=true] [-f repeat=20] [-f env="IL2WASM_NO_X=1"]
+name: probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      programs:
+        description: test program prefixes, space-separated (f223 t035 c127)
+        required: true
+      checked:
+        description: checked mode (IL2WASM_IL_CHECKED=1)
+        type: boolean
+        default: false
+      repeat:
+        description: runs of each program (a flake hunt)
+        default: '1'
+      env:
+        description: extra environment, space-separated KEY=VALUE
+        default: ''
+
+run-name: probe ${{ inputs.programs }}${{ inputs.checked && ' (checked)' || '' }}
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      DOTNET_GCHeapHardLimit: '0x200000000'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Run ${{ inputs.programs }}
+        shell: bash
+        env:
+          PROGRAMS: ${{ inputs.programs }}
+          EXTRA: ${{ inputs.env }}
+          REPEAT: ${{ inputs.repeat }}
+          CHECKED: ${{ inputs.checked }}
+        run: |
+          [ "$CHECKED" = true ] && export IL2WASM_IL_CHECKED=1
+          for kv in $EXTRA; do export "$kv"; done
+          exe=tests/Il2Wasm.IL.Tests/bin/Release/net11.0/Il2Wasm.IL.Tests.exe
+          fail=0
+          for p in $PROGRAMS; do
+            for i in $(seq 1 "$REPEAT"); do
+              echo "::group::$p run $i"
+              if "$exe" "$p" > "$RUNNER_TEMP/out.txt" 2>&1; then r=pass; else r=FAIL; fail=1; fi
+              cat "$RUNNER_TEMP/out.txt"
+              echo "::endgroup::"
+              echo "$p run $i: $r"
+              echo "- $p run $i: $r" >> "$GITHUB_STEP_SUMMARY"
+              [ $r = FAIL ] && { echo '```'; tail -40 "$RUNNER_TEMP/out.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            done
+          done
+          exit $fail

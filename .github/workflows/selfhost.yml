@@ -1,0 +1,49 @@
+# Self-hosting (SPEC 10, 13; docs/SELFHOST-IL.md): il2wasm compiles itself to WebAssembly, and the self-hosted module
+# compiles the sample programs to the same bytes as the .NET build (tools/selfhost-il.mjs). A heavy job: about 8.5 GB
+# of the compiler's heap and several times the desk's 7 minutes on a 4-core runner. Runs on push to main (a newer push
+# cancels it) and by hand on a branch: gh workflow run selfhost.yml --ref work/<task>
+name: selfhost
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**/*.md', 'tests/**']
+  workflow_dispatch:
+
+concurrency:
+  group: selfhost-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  selfhost:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      MSYS_NO_PATHCONV: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Build Roslyn as a program (the samples' C# compiler)
+        run: dotnet build -c Release tools/selfhost-il/Csc
+      - name: il2wasm compiles itself
+        shell: bash
+        env:
+          DOTNET_GCHeapHardLimit: '0x300000000'
+        run: |
+          start=$(date +%s)
+          dotnet src/Il2Wasm.Cli/bin/Release/net11.0/il2wasm.dll src/Il2Wasm.Cli/bin/Release/net11.0/il2wasm.dll \
+            -o "$RUNNER_TEMP/il2wasm.self.wasm" --max-pages 65536 --framework artifacts/framework
+          echo "built in $(( $(date +%s) - start )) s, $(stat -c %s "$RUNNER_TEMP/il2wasm.self.wasm") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The self-hosted compiler against the .NET build
+        shell: bash
+        run: |
+          node tools/selfhost-il.mjs --il2wasm "$RUNNER_TEMP/il2wasm.self.wasm" --times \
+            tools/selfhost-il/Samples/hello.cs tools/selfhost-il/Samples/mix.cs 2>&1 | tee "$RUNNER_TEMP/selfhost.txt"
+          code=${PIPESTATUS[0]}
+          { echo '```'; cat "$RUNNER_TEMP/selfhost.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selfhost
+          path: ${{ runner.temp }}/selfhost.txt

@@ -1,10 +1,14 @@
 # On every push to main or to an agent's work/** branch, and on pull requests: the retired-compiler check, then the IL
 # tests split over runners (IL2WASM_SHARD=i/n by a hash of each program's name) in the shipped and the checked build
 # (freed memory poisoned, counts verified), and the cycles and threads suites. docs/STATUS.md says what each covers.
+# GitHub runs about 20 jobs at once for the whole account (Free plan), so a push to a work/** branch runs the shipped
+# build only (9 jobs, not 15); main, pull requests and a dispatch run both builds: dispatch it on a branch before merging
+# (gh workflow run ci.yml --ref work/<task>). A push that changes only documentation runs nothing.
 name: ci
 on:
   push:
     branches: [main, 'work/**']
+    paths-ignore: ['docs/**', '**/*.md']
   pull_request:
   workflow_dispatch:
 concurrency:
@@ -25,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
-        mode: [shipped, checked]
+        mode: ${{ fromJSON(github.event_name == 'push' && github.ref != 'refs/heads/main' && '["shipped"]' || '["shipped", "checked"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup

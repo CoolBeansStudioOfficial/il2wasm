@@ -1,0 +1,70 @@
+# Speed, size, peak memory and frame times against NativeAOT-LLVM's WebAssembly (SPEC sections 1, 7.6 and 10).
+# Both sides are built and run on the same runner in the same Node, so the comparison is relative: a GitHub runner's
+# absolute times differ from the desk's, the ratios are what to read. Each job uploads its JSON and puts the table in
+# the step summary. Runs on every push to main; dispatch it on a work/** branch to measure a change.
+name: bench
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**/*.md', 'tests/**']
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: runs per side (each the best of five in-process repetitions)
+        default: '5'
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [bench, frames, frames-threads]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      DOTNET_GCHeapHardLimit: '0x200000000'
+      MSYS_NO_PATHCONV: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Emscripten SDK 3.1.56 (NativeAOT-LLVM links with it)
+        uses: actions/cache@v4
+        id: emsdk-cache
+        with:
+          path: ${{ runner.temp }}/emsdk
+          key: emsdk-3.1.56-${{ runner.os }}
+      - name: Install the Emscripten SDK
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk.bat install 3.1.56
+          ./emsdk.bat activate 3.1.56
+      - name: Run ${{ matrix.tool }}
+        shell: bash
+        run: |
+          export EMSDK="$(cygpath -m "$RUNNER_TEMP/emsdk")"
+          RUNS="${{ github.event.inputs.runs || '5' }}"
+          case "${{ matrix.tool }}" in
+            bench)  ARGS=(--runs "$RUNS") ;;
+            frames) ARGS=(--runs 3 --js-young 32) ;;
+            frames-threads) ARGS=(--runs 3) ;;
+          esac
+          set +e
+          node tools/${{ matrix.tool }}.mjs "${ARGS[@]}" --json "$RUNNER_TEMP/${{ matrix.tool }}.json" 2>&1 | tee "$RUNNER_TEMP/${{ matrix.tool }}.txt"
+          code=${PIPESTATUS[0]}
+          { echo "### ${{ matrix.tool }} (exit $code)"; echo '```'; cat "$RUNNER_TEMP/${{ matrix.tool }}.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.tool }}
+          path: |
+            ${{ runner.temp }}/${{ matrix.tool }}.json
+            ${{ runner.temp }}/${{ matrix.tool }}.txt
