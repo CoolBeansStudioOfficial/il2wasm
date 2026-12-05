@@ -246,7 +246,7 @@ public readonly record struct PathStep(int Key, bool Elem);
 /// prefix rule). A longer path, or a value that comes from no path, is generic: null here, always Owned.</summary>
 public sealed class BorrowPath : IEquatable<BorrowPath>
 {
-    public const int MaxSteps = 3;
+    public const int MaxSteps = 4;
     public readonly RootKind Root;
     /// <summary>Arg: the parameter index; Val: the Node.Id; Static: the key id; Var: the variable's index.</summary>
     public readonly int Index;
