@@ -158,7 +158,7 @@ A project becomes an il2wasm project through one package reference. No workload,
   write no `global.json`, so a user's project builds with any SDK ≥ 11. A .NET 10 SDK user gets
   `NETSDK1045 (net11.0)`, a clear message. Multi-targeting the compiler to net10.0 is a later decision (risk R5).
 - **Where packages go:** nuget.org, as `Il2Wasm`, `Il2Wasm.Framework` and `Il2Wasm.Templates` (the owner's DECISION,
-  through `release.yml`; 2.8). Until the owner's key exists, `release.yml` attaches the nupkgs to a GitHub Release, and
+  through `release.yml` with Trusted Publishing; 2.8). Until the owner's nuget.org policy exists, `release.yml` attaches the nupkgs to a GitHub Release, and
   the docs also give `dotnet new install <path>` with a `nuget.config` naming a local source.
 
 ### 2.2 The loader: `il2wasm.mjs` (piece B)
@@ -412,11 +412,16 @@ grown. The repository's samples keep importing it by path, and then it uses the 
   - macOS IL suites are not added. The product check shows the compiler runs there, and the cross-OS determinism job
     (work/linux-ci) gains macOS through the integrator, who owns ci.yml.
 - **`release.yml`:** only on a `v*` tag. It packs, runs the product check, and attaches the nupkgs to a GitHub Release.
-  Then it pushes to nuget.org with `dotnet nuget push --api-key ${{ secrets.NUGET_API_KEY }}` (the owner's DECISION,
-  coord/shift-7/20261205-222955-lead.md):
-  - when the secret is unset, the push step is skipped with a clear message, and the GitHub Release stays the
-    fallback;
-  - the owner makes the key and the secret and applies for the prefix reservation. No session handles the key;
+  Then it pushes to nuget.org through **Trusted Publishing** (GitHub OIDC; the lead's DECISION
+  coord/shift-7/20261205-223531-lead.md, which replaces the API-key secret). No long-lived secret exists anywhere:
+  - the publish job is `nuget-publish`. It runs in the GitHub environment **`nuget`**, so the owner can add
+    protection rules, and has `permissions: id-token: write`;
+  - `NuGet/login` exchanges the OIDC token for a short-lived key. The nuget.org user name comes from the repository
+    variable `NUGET_USER`. Then `dotnet nuget push --api-key <that key>` pushes;
+  - the owner creates the Trusted Publishing policy on nuget.org (repository `CoolBeansStudioOfficial/il2wasm`,
+    workflow `release.yml`, environment `nuget`) and applies for the `Il2Wasm` prefix. No session does either;
+  - when the policy or `NUGET_USER` is missing, the push step fails with a message naming both. The GitHub Release
+    job, which runs first and does not depend on it, still has the packages;
   - releases happen only from a `v*` tag the owner pushes. No session pushes a release tag.
 - **User docs** in `docs/user/`:
   - `getting-started.md` (fresh machine to page, every command verified by product-check);
@@ -513,8 +518,9 @@ file. "New" means the file does not exist yet.
 
 ## 7. Questions out
 
-1. **lead/owner:** publishing to nuget.org. Approved by the owner: the `Il2Wasm` prefix, a `NUGET_API_KEY` secret the
-   owner makes, releases only from the owner's tags.
+1. **lead/owner:** publishing to nuget.org. Approved by the owner: the `Il2Wasm` prefix and Trusted Publishing (OIDC)
+   from `release.yml`, environment `nuget`, with the user name in the repository variable `NUGET_USER`. Releases only
+   from the owner's tags.
 2. **design-lead-1:** a cache shipped read-only. Answered yes, with conditions (2.4).
 3. **design-lead-5:** one call in `Lower/DebugInfo.cs`. Answered: piece D adds the call itself. Shift 5's change is
    done (work/shift-5 baba772); D rebases on it when it lands.
