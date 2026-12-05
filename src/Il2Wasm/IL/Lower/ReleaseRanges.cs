@@ -25,7 +25,7 @@ namespace Il2Wasm.IL.Lower;
 public sealed partial class IlCompiler
 {
     static readonly bool s_noExactRanges = Environment.GetEnvironmentVariable("IL2WASM_NO_EXACT_RANGES") == "1";
-    /// <summary>IL2WASM_EXACT_RANGES_BREAK=1 (f224's proof that the loop's copy is the destruction): the fields are not let go.</summary>
+    /// <summary>IL2WASM_EXACT_RANGES_BREAK=1 (f780's proof that the loop's copy is the destruction): the fields are not let go.</summary>
     static readonly bool s_exactRangesBreak = Environment.GetEnvironmentVariable("IL2WASM_EXACT_RANGES_BREAK") == "1";
     /// <summary>The release ranges whose bodies wait for the whole program (the groups, the weak handles' hook): filled
     /// by EmitExactRanges in GenerateLate.</summary>
