@@ -436,21 +436,45 @@ public static class Inline
     {
         if (b.Regions.Count > 1 || b.UsesLocAlloc || b.FiltersOnePass) return false;
         if (b.Vars.Count == 0) return true;
-        if (s_noStructs) return false;
+        bool anyStruct = false;
         for (int i = 0; i < b.Vars.Count; i++)
         {
             var v = b.Vars[i];
-            if (v.ArgIndex < 0 || v.Kind != VK.Struct || Kinds.Counted(v.Type)) return false;
+            if (ScalarArgCopy(b, i)) continue;
+            if (s_noStructs || v.ArgIndex < 0 || v.Kind != VK.Struct || Kinds.Counted(v.Type)) return false;
+            anyStruct = true;
         }
-        // (each use of a variable: read whole, or its address the base of an ldfld and nothing else)
+        if (!anyStruct) return true;
+        // (each use of a struct argument's variable: read whole, or its address the base of an ldfld and nothing else)
         foreach (var x in b.Blocks)
             foreach (var n in x.Phis.Concat(x.Code))
             {
-                if (n.Op == Opc.VarSt) return false;
+                if (n.Op == Opc.VarSt && b.Vars[(int)n.I].ArgIndex >= 0) return false;
                 for (int k = 0; k < n.A.Length; k++)
-                    if (n.A[k].Op == Opc.LocA && !(n.Op == Opc.LdFld && k == 0) && !(s_structsBreak && n.Op is Opc.StFld or Opc.LdFldA && k == 0)) return false;
+                    if (n.A[k].Op == Opc.LocA && b.Vars[(int)n.A[k].I].ArgIndex >= 0 && !(n.Op == Opc.LdFld && k == 0) && !(s_structsBreak && n.Op is Opc.StFld or Opc.LdFldA && k == 0)) return false;
             }
         return true;
+    }
+
+    /// <summary>IL2WASM_NO_INLINE_ARG_COPIES=1: a callee with a number argument whose address it takes is not inlined, as before.</summary>
+    static readonly bool s_noArgCopies = Environment.GetEnvironmentVariable("IL2WASM_NO_INLINE_ARG_COPIES") == "1";
+
+    /// <summary>A number argument whose address the callee takes (`x.Equals(y)` on an int parameter of GenericEqualityComparer&lt;int&gt;.Equals,
+    /// `obj.GetHashCode()`): the importer copies it into a variable at the entry, and the entry's store is the first thing that names
+    /// the variable. Spliced, the variable becomes one of the caller's own (Splice), set at each inlined entry as the call set it, so
+    /// the callee's zero-initialized locals are not needed.</summary>
+    static bool ScalarArgCopy(Body b, int slot)
+    {
+        if (s_noArgCopies) return false;
+        var v = b.Vars[slot];
+        if (v.ArgIndex >= 0 || v.Kind is not (VK.I32 or VK.I64 or VK.F32 or VK.F64) || Kinds.Counted(v.Type)) return false;
+        foreach (var n in b.Blocks[0].Code)
+        {
+            if (n.Op == Opc.VarSt && (int)n.I == slot) return n.A.Length == 1 && n.A[0].Op == Opc.Arg;
+            if (n.Op is Opc.VarLd or Opc.LocA && (int)n.I == slot) return false;
+            foreach (var a in n.A) if (a.Op is Opc.VarLd or Opc.LocA && (int)a.I == slot) return false;
+        }
+        return false;
     }
 
     /// <summary>The struct arguments' variables read in the callee's copy: the caller's values (VarLd and LocA of
@@ -579,6 +603,14 @@ public static class Inline
         for (int i = 0; i < cb.Args.Length; i++) subst[cb.Args[i]] = call.A[i];
         var gone = new HashSet<Node>();
         StructArgs(cb, call, subst, gone);
+        // (a number argument's copy, Shaped's ScalarArgCopy: a variable of the caller's own, one per site)
+        Dictionary<int, int>? slots = null;
+        for (int i = 0; i < cb.Vars.Count; i++)
+            if (cb.Vars[i].ArgIndex < 0)
+            {
+                (slots ??= [])[i] = body.Vars.Count;
+                body.Vars.Add(new Var { Kind = cb.Vars[i].Kind, Type = cb.Vars[i].Type, InFrame = cb.Vars[i].InFrame });
+            }
         var rets = new List<(Block, Node?)>();
         // (the callee's frame, inside the call's own; the callee's nodes keep their IL offsets, in the callee)
         // (a callee that cannot throw by itself, whose only fault is a null this of a callvirt: .NET's JIT has inlined it, so a trace names the caller; it gets no frame)
@@ -591,6 +623,7 @@ public static class Inline
             foreach (var n in x.Phis.Concat(x.Code))
             {
                 n.Id = body.NextId();
+                if (slots != null && n.Op is Opc.VarLd or Opc.VarSt or Opc.LocA && slots.TryGetValue((int)n.I, out int ns)) n.I = ns;
                 if (frame == null) { n.ILOffset = call.ILOffset; n.Inl = call.Inl; }
                 else if (n.ILOffset >= 0) n.Inl = InlineFrame.Rebase(n.Inl, frame);
                 for (int k = 0; k < n.A.Length; k++) if (subst.TryGetValue(n.A[k], out var r)) n.A[k] = r;
