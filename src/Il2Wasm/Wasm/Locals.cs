@@ -25,6 +25,7 @@ static partial class Locals
     {
         if (s_noCoalesce || f.IsImport || f.Body.Count == 0) return;
         Coalesce(f);
+        SelfCopies(f);
         Renumber(f);
     }
 
@@ -46,7 +47,7 @@ static partial class Locals
         int w = fl.Words;
         var inter = new ulong[nl][];
         for (int i = 0; i < nl; i++) inter[i] = new ulong[w];
-        void Edge(int x, ulong[] live)
+        void Edge(int x, ulong[] live, int except = -1)
         {
             for (int k = 0; k < w; k++)
             {
@@ -55,13 +56,22 @@ static partial class Locals
                 {
                     int t = System.Numerics.BitOperations.TrailingZeroCount(bits); bits &= bits - 1;
                     int y = k * 64 + t;
-                    if (y == x || y >= nl) continue;
+                    if (y == x || y >= nl || y == except) continue;
                     Set(inter[x], y); Set(inter[y], x);
                 }
             }
         }
+        // (a copy, `local.get y; local.set x`: x and y hold the same value after it, so the copy alone does not make
+        // them interfere (Chaitin's rule); each copy's pair is tried first when x picks its class, and a copy of a local
+        // into itself goes)
+        var copies = new List<(int x, int y)>();
         for (int i = 0; i < b.Count; i++)
-            if (b[i].Op is Op.LocalSet or Op.LocalTee && b[i].Imm < nl) Edge((int)b[i].Imm, fl.LiveOut[i]);
+            if (b[i].Op is Op.LocalSet or Op.LocalTee && b[i].Imm < nl)
+            {
+                int src = !s_noCopyCoalesce && i > 0 && b[i - 1].Op == Op.LocalGet && b[i - 1].Imm < nl && b[i - 1].Imm != b[i].Imm ? (int)b[i - 1].Imm : -1;
+                Edge((int)b[i].Imm, fl.LiveOut[i], src);
+                if (src >= 0) copies.Add(((int)b[i].Imm, src));
+            }
         var entry = fl.LiveIn[0];
         for (int x = 0; x < nl; x++) if (Has(entry, x)) Edge(x, entry);
         // (a parameter is written at the entry, with its argument: against every local live there)
@@ -73,9 +83,32 @@ static partial class Locals
         if (!s_noParamReuse) for (int x = 0; x < np; x++) members[x] = [x];
         ValType TypeOf(int i) => i < np ? f.Type.Params[i] : f.Locals[i - np];
         bool any = false;
+        var partners = new Dictionary<int, List<int>>();
+        foreach (var (x, y) in copies)
+        {
+            if (!partners.TryGetValue(x, out var px)) partners[x] = px = [];
+            px.Add(y);
+            if (!partners.TryGetValue(y, out var py)) partners[y] = py = [];
+            py.Add(x);
+        }
+        bool TryJoin(int x, int r)
+        {
+            if (!members.TryGetValue(r, out var list) || TypeOf(r) != TypeOf(x)) return false;
+            foreach (var m in list) if (Has(inter[x], m)) return false;
+            list.Add(x); rep[x] = r;
+            return true;
+        }
         for (int x = np; x < nl; x++)
         {
             var t = f.Locals[x - np];
+            // (the class of a local x is copied from or to, first)
+            if (partners.TryGetValue(x, out var ps))
+            {
+                bool joined = false;
+                foreach (var y in ps)
+                    if (y < x && TryJoin(x, rep[y])) { joined = true; any = true; break; }
+                if (joined) continue;
+            }
             foreach (var (r, list) in members)
             {
                 if (TypeOf(r) != t) continue;
@@ -92,6 +125,30 @@ static partial class Locals
             if (b[i].Op is Op.LocalGet or Op.LocalSet or Op.LocalTee && b[i].Imm < nl && rep[b[i].Imm] != b[i].Imm)
                 b[i] = b[i] with { Imm = rep[b[i].Imm] };
     }
+
+    /// <summary>After Coalesce: a local copied into itself, `local.get x; local.set x`, is nothing, and `local.get x;
+    /// local.tee x` the get; `local.set x; local.get x` is `local.tee x`.</summary>
+    static void SelfCopies(WasmFunction f)
+    {
+        if (s_noCopyCoalesce) return;
+        var b = f.Body;
+        int wpos = 0;
+        for (int i = 0; i < b.Count; i++)
+        {
+            var ins = b[i];
+            if (i + 1 < b.Count && ins.Op == Op.LocalGet && b[i + 1].Op is Op.LocalSet or Op.LocalTee && b[i + 1].Imm == ins.Imm)
+            {
+                if (b[i + 1].Op == Op.LocalTee) b[wpos++] = ins;
+                i++;
+                continue;
+            }
+            if (ins.Op == Op.LocalGet && wpos > 0 && b[wpos - 1].Op == Op.LocalSet && b[wpos - 1].Imm == ins.Imm) { b[wpos - 1] = b[wpos - 1] with { Op = Op.LocalTee }; continue; }
+            b[wpos++] = ins;
+        }
+        b.RemoveRange(wpos, b.Count - wpos);
+    }
+
+    static readonly bool s_noCopyCoalesce = Environment.GetEnvironmentVariable("IL2WASM_NO_COPY_COALESCE") == "1";
 
     sealed class Flow
     {
