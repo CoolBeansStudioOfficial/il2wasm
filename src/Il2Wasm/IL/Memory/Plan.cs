@@ -86,6 +86,8 @@ public static class Plan
     /// <summary>IL2WASM_PLAN_SLOW=ms: each plan that takes at least that long, on stderr.</summary>
     static readonly int s_slow = int.TryParse(Environment.GetEnvironmentVariable("IL2WASM_PLAN_SLOW"), out int ms) ? ms : 0;
 
+    /// <summary>IL2WASM_NO_LATER_KEEPS=1: a keep made later in the user's block counts at the user (the old liveness).</summary>
+    static readonly bool s_noLaterKeeps = Environment.GetEnvironmentVariable("IL2WASM_NO_LATER_KEEPS") == "1";
     static readonly bool s_noLoopPhiRoot = Environment.GetEnvironmentVariable("IL2WASM_NO_LOOP_PHI_ROOT") == "1";
     static readonly bool s_noDeadVars = Environment.GetEnvironmentVariable("IL2WASM_NO_DEAD_VARS") == "1";
     static readonly bool s_noPersistentPhis = Environment.GetEnvironmentVariable("IL2WASM_NO_PERSISTENT_PHIS") == "1";
@@ -835,7 +837,7 @@ public static class Plan
                         var n = b.Code[i];
                         live.Remove(n);
                         later.Add(n);
-                        foreach (var a in n.A) foreach (var k in K(a)) if (!Skip(k, n) && !later.Contains(k)) live.Add(k);
+                        foreach (var a in n.A) foreach (var k in K(a)) if (!Skip(k, n) && (s_noLaterKeeps || !later.Contains(k))) live.Add(k);
                     }
                     foreach (var phi in b.Phis) live.Remove(phi);
                     if (!outSet.SetEquals(_liveOut[b])) { _liveOut[b] = outSet; changed = true; }
@@ -957,7 +959,7 @@ public static class Plan
                         // (a keeper taken after a call is a base of the call's result, but not of its own take)
                         // (nor a value made later in the block: a span local read before the array copied into it
                         // through its address is made, `s.ToArray()` in a loop, does not hold that array yet)
-                        if (v == a || Skip(v, n) || later.Contains(v) || !seen.Add(v)) continue;
+                        if (v == a || Skip(v, n) || !s_noLaterKeeps && later.Contains(v) || !seen.Add(v)) continue;
                         if (!live.Contains(v))
                         {
                             if (n.Op == Opc.Ret && !IsRef(a) && KeepCase(v, a)) (kept ??= []).Add(v);
