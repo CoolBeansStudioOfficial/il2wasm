@@ -18,13 +18,15 @@ namespace Il2Wasm.IL.Lower;
 /// <para>Record (i32 words): present (1), layout (0 auto, 1 sequential, 2 explicit), pack, size attribute, charset
 /// (0 ansi, 1 unicode, 2 auto), data base (the managed offset of the first data byte: 0 for a structure, the object
 /// header for a class, whose field offsets include it), field count, address of the fields.</para>
-/// <para>A field is eleven words: name (the address of a string), managed offset, kind, type id, native type (the
+/// <para>A field is twelve words: name (the address of a string), managed offset, kind, type id, native type (the
 /// ECMA-335 NativeType of its marshalling descriptor, 0 none), managed size, count (a fixed array's or fixed buffer's
-/// length), element kind, element native type, element type id (-1 none), flags (1: a private field).
+/// length), element kind, element native type, element type id (-1 none), flags (1: a private field), the id of the type that
+/// declares it (a base's, for the fields an explicit layout lists flat; the class's own, for its base entry).
 /// A class's base is an entry of kind base (its type id): laid out as a structure of its own, first (an explicit
 /// layout lists the base's fields instead). Kinds: 1 bool, 2 char, 3 scalar, 4 structure, 5 string, 6 fixed array
 /// (ByValArray: a reference to an array), 7 not marshalable, 8 fixed buffer (inline elements), 9 base, 10 delegate (a
-/// function pointer), 11 a formatted class (a reference: laid out inline as a structure of its own, zero when null). A field's type id is its own (a structure's, or an array's, which the runtime allocates).</para>
+/// function pointer), 11 a formatted class (a reference: laid out inline as a structure of its own, zero when null). A field's type id is its own (a structure's, or an array's, which the runtime allocates).
+/// A field that is not marshalable has, in the count word, why (NotMarshalableReason).</para>
 /// </summary>
 public sealed partial class IlCompiler
 {
@@ -146,6 +148,20 @@ public sealed partial class IlCompiler
         return (KindNone, 0, -1);
     }
 
+    /// <summary>Why a field of this type cannot be marshalled, as CoreCLR on Unix (no COM) says it (MarshalLayout.CheckFields
+    /// has the messages): 1 an object (a VARIANT), 2 any other class or interface (a COM interface pointer), 3 a
+    /// StringBuilder, 4 an array without ByValArray, 5 a generic class, 6 anything else (a ByValArray of elements that
+    /// cannot be marshalled).</summary>
+    static int NotMarshalableReason(TypeDesc ft, (int Native, int Count, int ElementNative)? desc)
+    {
+        if (FixedBufferElement(ft) != null) return 6;
+        if (ft is ArrayType) return desc is { Native: NativeFixedArray } ? 6 : 4;
+        if (ft.IsObject) return 1;
+        if (ft is MetadataType mt && mt.GetName() == "StringBuilder" && mt.GetNamespace() == "System.Text") return 3;
+        if (ft.HasInstantiation) return 5;
+        return ft.IsValueType ? 6 : 2;
+    }
+
     /// <summary>The instance fields of a type, a class's inherited ones first (as its layout lists them), each in
     /// declaration order.</summary>
     static IEnumerable<FieldDesc> InstanceFieldsOf(TypeDesc t)
@@ -191,7 +207,7 @@ public sealed partial class IlCompiler
             {
                 // (the base: a structure of its own, at the start of the layout)
                 fieldRelocs.Add((fieldBytes.Count, StringLiteral("")));
-                foreach (var w in new[] { 0, 0, KindBase, final(BaseOf(t)!), 0, 0, 0, -1, 0, -1, 0 })
+                foreach (var w in new[] { 0, 0, KindBase, final(BaseOf(t)!), 0, 0, 0, -1, 0, -1, 0, final(t) })
                     fieldBytes.AddRange(BitConverter.GetBytes(w));
                 continue;
             }
@@ -233,11 +249,14 @@ public sealed partial class IlCompiler
                 kind = mk.Kind; size = mk.Size;
                 if (kind is KindStruct or KindClass) tid = final(ft);
             }
+            // (a member that cannot be marshalled: why, in the count word; StructureToPtr, PtrToStructure and
+            // DestroyStructure throw TypeLoadException naming it and its declaring type)
+            if (kind == KindNone) count = NotMarshalableReason(ft, desc);
             // (a private field: a base class's is found by no lookup by name through a derived type, as the desktop's
             // reflection does not find it)
             int flags = f is EcmaField ef && ((int)ef.Attributes & 0x7) == 0x1 ? 1 : 0;
             fieldRelocs.Add((fieldBytes.Count, StringLiteral(f.Name.ToString())));
-            foreach (var w in new[] { 0, f.Offset.AsInt, kind, tid, native, size, count, ekind, enative, etid, flags })
+            foreach (var w in new[] { 0, f.Offset.AsInt, kind, tid, native, size, count, ekind, enative, etid, flags, final(f.OwningType) })
                 fieldBytes.AddRange(BitConverter.GetBytes(w));
         }
         var header = new List<byte>();

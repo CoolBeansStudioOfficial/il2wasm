@@ -39,7 +39,11 @@ namespace System.Runtime.InteropServices
         {
             ArgumentNullException.ThrowIfNull(structuretype);
             if (structuretype is not RuntimeType rt) throw new ArgumentException(SR.Argument_MustBeRuntimeType, nameof(structuretype));
-            MarshalLayout.DestroyStructure(ptr.ToInt32(), MarshalLayout.RecordOrThrow(rt.TypeId));
+            // (a type without layout: what CoreCLR's marshaller says of it)
+            int rec = MarshalLayout.Record(rt.TypeId);
+            if (rec == 0) throw new ArgumentException(SR.Argument_MustHaveLayoutOrBeBlittable, nameof(structuretype));
+            MarshalLayout.CheckFields(rec, rt.TypeId, true);
+            MarshalLayout.DestroyStructure(ptr.ToInt32(), rec);
         }
 
                 [EditorBrowsable(EditorBrowsableState.Never)]
@@ -48,7 +52,7 @@ namespace System.Runtime.InteropServices
             ArgumentNullException.ThrowIfNull(t);
             ArgumentNullException.ThrowIfNull(fieldName);
             if (t is not RuntimeType rt) throw new ArgumentException(SR.Argument_MustBeRuntimeType, nameof(t));
-            return new IntPtr(MarshalLayout.OffsetOf(MarshalLayout.RecordOrThrow(rt.TypeId), fieldName, rt.FullName!));
+            return new IntPtr(MarshalLayout.OffsetOf(rt.TypeId, fieldName, rt.FullName!));
         }
 
         [RequiresDynamicCode("Marshalling code for the object might not be available. Use the StructureToPtr<T> overload instead.")]
@@ -57,7 +61,9 @@ namespace System.Runtime.InteropServices
         {
             ArgumentNullException.ThrowIfNull(structure);
             int id = Il2Wasm.Runtime.Rt.TypeId(structure);
-            int rec = MarshalLayout.RecordOrThrow(id);
+            int rec = MarshalLayout.StructureRecordOrThrow(id);
+            // (an old structure to free is walked whole first: what it holds is checked before anything is written)
+            MarshalLayout.CheckFields(rec, id, fDeleteOld);
             if (fDeleteOld) MarshalLayout.Destroy(ptr.ToInt32(), rec);
             MarshalLayout.ToNative(Il2Wasm.Runtime.Rt.AddressOf(structure) + Il2Wasm.Runtime.TypeInfo.BoxOffset(id), rec, ptr.ToInt32());
             GC.KeepAlive(structure); // read through its raw address above
@@ -85,7 +91,9 @@ namespace System.Runtime.InteropServices
         {
             int id = Il2Wasm.Runtime.Rt.TypeId(structure);
             if (!allowValueClasses && Il2Wasm.Runtime.TypeInfo.Type(id).IsValueType) throw new ArgumentException(SR.Argument_StructMustNotBeValueClass, nameof(structure));
-            MarshalLayout.FromNative(ptr.ToInt32(), MarshalLayout.RecordOrThrow(id), Il2Wasm.Runtime.Rt.AddressOf(structure) + Il2Wasm.Runtime.TypeInfo.BoxOffset(id));
+            int rec = MarshalLayout.StructureRecordOrThrow(id);
+            MarshalLayout.CheckFields(rec, id, true);
+            MarshalLayout.FromNative(ptr.ToInt32(), rec, Il2Wasm.Runtime.Rt.AddressOf(structure) + Il2Wasm.Runtime.TypeInfo.BoxOffset(id));
             GC.KeepAlive(structure); // written through its raw address above
         }
 
@@ -109,13 +117,17 @@ namespace System.Runtime.InteropServices
             int id = Il2Wasm.Runtime.TypeInfo.Id(t);
             // (a structure the program's marshalling calls can name has its record: its native layout, from its fields)
             int rec = MarshalLayout.Record(id);
-            if (rec != 0) return MarshalLayout.Layout(rec, null).Size;
+            if (rec != 0)
+            {
+                if (throwIfNotMarshalable && MarshalLayout.HasOwnBadField(rec)) throw new ArgumentException(MarshalLayout.NotSizableMessage(id));
+                return MarshalLayout.Layout(rec, null).Size;
+            }
             if (id == Il2Wasm.Runtime.Rt.TypeId((object)true)) return 4;
             if (id == Il2Wasm.Runtime.Rt.TypeId((object)'a')) return 1;
             // (a pointer or function pointer type: a pointer's size)
             if ((Il2Wasm.Runtime.TypeInfo.Flags2(id) & 32) != 0 || Il2Wasm.Runtime.TypeInfo.CorElementType(id) == 0x1B) return IntPtr.Size;
             if ((Il2Wasm.Runtime.TypeInfo.Flags(id) & 1) != 0) return Il2Wasm.Runtime.TypeInfo.Size(id);
-            if (throwIfNotMarshalable) throw new ArgumentException("Type cannot be marshaled as an unmanaged structure; no meaningful size or offset can be computed.");
+            if (throwIfNotMarshalable) throw new ArgumentException(MarshalLayout.NotSizableMessage(id));
             return 4;
         }
 
@@ -311,8 +323,8 @@ namespace System.Runtime.InteropServices
     {
         const string NoLayoutMessage = "Type cannot be marshaled as an unmanaged structure; no meaningful size or offset can be computed.";
         const string ArrayLengthMessage = "Type could not be marshaled because the length of an embedded array instance does not match the declared length in the layout.";
-        const int FieldWords = 11;
-        const int KBool = 1, KChar = 2, KScalar = 3, KStruct = 4, KString = 5, KFixedArray = 6, KInline = 8, KBase = 9, KDelegate = 10, KClass = 11, KSafeHandle = 12, KCriticalHandle = 13;
+        const int FieldWords = 12;
+        const int KBool = 1, KChar = 2, KScalar = 3, KStruct = 4, KString = 5, KFixedArray = 6, KNone = 7, KInline = 8, KBase = 9, KDelegate = 10, KClass = 11, KSafeHandle = 12, KCriticalHandle = 13;
         const int LayoutSequential = 1, LayoutExplicit = 2;
         const int CharsetAnsi = 0;
         const int NativeBool = 0x02, NativeI1 = 0x03, NativeU1 = 0x04, NativeI2 = 0x05, NativeU2 = 0x06, NativeI4 = 0x07, NativeU4 = 0x08,
@@ -329,11 +341,74 @@ namespace System.Runtime.InteropServices
             return rec;
         }
 
-        public static int RecordOrThrow(int id)
+        public static string NotSizableMessage(int id) =>
+            "Type '" + Il2Wasm.Runtime.TypeInfo.Type(id).FullName + "' cannot be marshaled as an unmanaged structure; no meaningful size or offset can be computed.";
+
+        /// <summary>The record of a type SizeOf or OffsetOf lays out: none, or a field of its own or of a base that cannot be
+        /// marshalled, is the ArgumentException CoreCLR throws (a structure that only holds such a type is laid out).</summary>
+        public static int SizableOrThrow(int id)
         {
             int rec = Record(id);
-            if (rec == 0) throw new ArgumentException(NoLayoutMessage);
+            if (rec == 0 || HasOwnBadField(rec)) throw new ArgumentException(NotSizableMessage(id));
             return rec;
+        }
+
+        /// <summary>The record of a type StructureToPtr or PtrToStructure marshals (CoreCLR's message for a type without layout).</summary>
+        public static int StructureRecordOrThrow(int id)
+        {
+            int rec = Record(id);
+            if (rec == 0) throw new ArgumentException(SR.Argument_MustHaveLayoutOrBeBlittable + " (Parameter 'type')", "structure");
+            return rec;
+        }
+
+        /// <summary>Whether a field of the type itself, or of a base, cannot be marshalled.</summary>
+        public static bool HasOwnBadField(int rec)
+        {
+            for (int i = 0, n = FieldCount(rec); i < n; i++)
+            {
+                int f = FieldAt(rec, i);
+                if (W(f, 2) == KNone || W(f, 2) == KBase && Record(W(f, 3)) is int b and not 0 && HasOwnBadField(b)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Throws what CoreCLR throws when it makes a structure's marshalling code (TypeLoadException), before
+        /// anything is read or written, when a field cannot be marshalled: the type's own fields first, in order, then its
+        /// base's, then (deep) those of the structures and classes it holds inline. StructureToPtr checks the structures it
+        /// holds only as it reaches them, as CoreCLR makes their code only then (ToNativeFields); a ByValArray's elements
+        /// are not checked, as CoreCLR does not check them. SizeOf and OffsetOf throw ArgumentException instead.</summary>
+        public static void CheckFields(int rec, int id, bool deep)
+        {
+            int n = FieldCount(rec);
+            for (int i = 0; i < n; i++) if (W(FieldAt(rec, i), 2) == KNone && W(FieldAt(rec, i), 11) == id) ThrowField(FieldAt(rec, i));
+            for (int i = 0; i < n; i++)
+            {
+                int f = FieldAt(rec, i);
+                if ((W(f, 2) == KBase || deep && W(f, 2) is KStruct or KClass) && Record(W(f, 3)) is int inner and not 0) CheckFields(inner, W(f, 3), deep);
+            }
+            // (last, a base's fields that an explicit layout lists flat: they are the base's, checked as the base's)
+            for (int i = 0; i < n; i++) if (W(FieldAt(rec, i), 2) == KNone && W(FieldAt(rec, i), 11) != id) ThrowField(FieldAt(rec, i));
+        }
+
+        // (the exception of a structure field whose marshalling code fails as StructureToPtr reaches it: what was written
+        // before it stays, as in CoreCLR, so ToNative does not undo the write)
+        [ThreadStatic] static Exception? t_keepWritten;
+
+        static void ThrowField(int f)
+        {
+            string why = W(f, 6) switch
+            {
+                1 => "Invalid managed/unmanaged type combination (Marshaling to and from COM VARIANTs isn't supported).",
+                2 => "Invalid managed/unmanaged type combination (Marshaling to and from COM interface pointers isn't supported).",
+                3 => "Struct or class fields cannot be of type StringBuilder. The same effect can usually be achieved by using a String field and preinitializing it to a string with length matching the length of the appropriate buffer.",
+                4 => "Invalid managed/unmanaged type combination (Array fields must be paired with ByValArray).",
+                5 => "Non-blittable generic types cannot be marshaled.",
+                _ => "Signature is not Interop compatible.",
+            };
+            // (the declaring type as its metadata names it: a nested type has no namespace there, so its simple name)
+            Type t = Il2Wasm.Runtime.TypeInfo.Type(W(f, 11));
+            string name = t.IsNested || string.IsNullOrEmpty(t.Namespace) ? t.Name : t.Namespace + "." + t.Name;
+            throw new TypeLoadException("Cannot marshal field '" + Il2Wasm.Runtime.Meta.S(W(f, 0)) + "' of type '" + name + "': " + why);
         }
 
         static int W(int addr, int word) => Il2Wasm.Runtime.Mem.LoadI32(addr + 4 * word);
@@ -360,6 +435,9 @@ namespace System.Runtime.InteropServices
                 case KDelegate:
                 case KSafeHandle:
                 case KCriticalHandle:
+                // (a member that cannot be marshalled takes four bytes where a structure holding it is laid out, as in
+                // CoreCLR, whatever the pointer size; marshalling it throws, CheckFields)
+                case KNone:
                     return (4, 4);
                 case KScalar:
                 {
@@ -416,14 +494,21 @@ namespace System.Runtime.InteropServices
             return (size, maxAlign);
         }
 
-        public static int OffsetOf(int rec, string fieldName, string typeName)
+        /// <summary>A field's native offset (CoreCLR: the field is looked up first; then the type that declares it must
+        /// be one SizeOf can lay out, or ArgumentException names that type).</summary>
+        public static int OffsetOf(int id, string fieldName, string typeName)
         {
-            if (TryOffset(rec, fieldName, false, out int off)) return off;
-            throw new ArgumentException("Field passed in is not a marshaled member of the type '" + typeName + "'.", nameof(fieldName));
+            int rec = Record(id);
+            if (rec == 0) throw new ArgumentException(NotSizableMessage(id));
+            if (!TryOffset(rec, id, fieldName, false, out int off, out int declaring))
+                throw new ArgumentException("Field passed in is not a marshaled member of the type '" + typeName + "'.", nameof(fieldName));
+            SizableOrThrow(declaring);
+            return off;
         }
 
-        /// <summary>A field's native offset by name: a class's inherited fields are found too, but not its private ones.</summary>
-        static bool TryOffset(int rec, string name, bool inherited, out int off)
+        /// <summary>A field's native offset by name, and the type that declares it: a class's inherited fields are found
+        /// too, but not its private ones.</summary>
+        static bool TryOffset(int rec, int id, string name, bool inherited, out int off, out int declaring)
         {
             int n = FieldCount(rec);
             var offs = new int[n];
@@ -433,13 +518,14 @@ namespace System.Runtime.InteropServices
                 int f = FieldAt(rec, i);
                 if (W(f, 2) == KBase)
                 {
-                    if (TryOffset(Record(W(f, 3)), name, true, out int inner)) { off = offs[i] + inner; return true; }
+                    if (TryOffset(Record(W(f, 3)), W(f, 3), name, true, out int inner, out declaring)) { off = offs[i] + inner; return true; }
                     continue;
                 }
-                if (inherited && (W(f, 10) & 1) != 0) continue;
-                if (Il2Wasm.Runtime.Meta.S(W(f, 0)) == name) { off = offs[i]; return true; }
+                if ((inherited || W(f, 11) != id) && (W(f, 10) & 1) != 0) continue;
+                if (Il2Wasm.Runtime.Meta.S(W(f, 0)) == name) { off = offs[i]; declaring = W(f, 11); return true; }
             }
             off = 0;
+            declaring = id;
             return false;
         }
 
@@ -514,6 +600,7 @@ namespace System.Runtime.InteropServices
             int size = Layout(rec, null).Size;
             Il2Wasm.Runtime.Mem.Fill(dst, 0, size);
             try { ToNativeFields(src, rec, dst); }
+            catch (Exception e) when (ReferenceEquals(e, t_keepWritten)) { t_keepWritten = null; throw; }
             catch
             {
                 // (a write that fails leaves nothing of it: what it made is freed and the structure is zero, as the desktop runtime leaves it)
@@ -574,6 +661,11 @@ namespace System.Runtime.InteropServices
                     case KBase:
                         ToNativeFields(ms, Record(tid), nd);
                         break;
+                    case KStruct:
+                        try { CheckFields(Record(tid), tid, true); }
+                        catch (TypeLoadException e) { t_keepWritten = e; throw; }
+                        ValueToNative(kind, tid, native, msize, charset, ms, nd);
+                        break;
                     case KSafeHandle:
                         throw new InvalidOperationException("A SafeHandle in a structure cannot be marshaled to native memory.");
                     case KCriticalHandle:
@@ -589,6 +681,7 @@ namespace System.Runtime.InteropServices
                         // (a formatted class is laid out inline; null leaves its bytes zero)
                         int obj = Il2Wasm.Runtime.Mem.LoadI32(ms);
                         if (obj == 0) { Il2Wasm.Runtime.Mem.Fill(nd, 0, Layout(Record(tid), null).Size); break; }
+                        CheckFields(Record(tid), tid, true);
                         ToNativeFields(obj, Record(tid), nd);
                         break;
                     }
