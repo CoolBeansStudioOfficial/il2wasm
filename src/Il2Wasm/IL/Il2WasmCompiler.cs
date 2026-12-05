@@ -94,7 +94,9 @@ public static class Il2WasmCompiler
         if (entry == null && !c.HasExports(null))
             return Failed("IL2W0004", $"{mainPath} has no Main and no assembly of the program has an export ([UnmanagedCallersOnly(EntryPoint = ...)])");
         var bytes = c.Compile(entry);
-        if (o.SourceMapUrl != null) bytes = WithCustomSection(bytes, "sourceMappingURL", Encoding.UTF8.GetBytes(o.SourceMapUrl));
+        // (the payload is a string as the tool conventions write one: its UTF-8 length, then the bytes; without the length
+        // Chromium ignores the section and DevTools never finds the map: docs/design/SHIFT-7.md 1.2)
+        if (o.SourceMapUrl != null) bytes = WithCustomSection(bytes, "sourceMappingURL", WasmString(o.SourceMapUrl));
         return new CompileResult { Module = bytes, Diagnostics = c.Diagnostics.Distinct().ToList(), SourceMap = c.SourceMap, Files = c.FilesBesideModule().ToList(), GeneratedFiles = c.GeneratedFilesBesideModule().ToList() };
     }
 
@@ -111,6 +113,15 @@ public static class Il2WasmCompiler
     }
 
     /// <summary>A module with one more custom section at its end.</summary>
+    static byte[] WasmString(string s)
+    {
+        var b = new List<byte>();
+        uint v = (uint)Encoding.UTF8.GetByteCount(s);
+        do { byte x = (byte)(v & 0x7f); v >>= 7; if (v != 0) x |= 0x80; b.Add(x); } while (v != 0);
+        b.AddRange(Encoding.UTF8.GetBytes(s));
+        return [.. b];
+    }
+
     static byte[] WithCustomSection(byte[] module, string name, byte[] data)
     {
         var body = new List<byte>();
