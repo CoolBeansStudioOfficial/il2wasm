@@ -42,7 +42,14 @@ The bar is that every NetWasm case passes, apart from timing the spec allows. Op
      YoungCollectionGc. These are allowed, not bugs.
    - 17 cases now have a second .NET answer from the linux-x64 oracle (the netwasm-oracle workflow). Rerun them
      against the merged oracle: some may pass now.
-   - Compile timeouts on the ComponentModel, Runtime and Text.Json library cases.
+   - Compile timeouts on the ComponentModel, Runtime and Text.Json library cases (netwasm.yml now allows 30 min). Text.Json
+     and Http.Json now match linux-x64 .NET byte for byte (work/nw-libraries: a plan release before a value's definition,
+     f742); System.Runtime.Tests ran out of memory after 13 min on a runner (two compiles at once).
+   - Library answers that are .NET's browser target's, not bugs (SPEC 9: the stock browser-wasm IL): Cryptography's
+     PlatformNotSupportedException for Aes/RSA/ECC/X509, `AesGcm.IsSupported` false and the browser build's case-sensitive
+     `CryptoConfig.CreateFromName` switch (no "sha256", "MD5", "hmacmd5"); Sockets, Mail, Requests, FileSystemWatcher,
+     HttpListener and Net.Security throw PlatformNotSupportedException. XmlSerializer: .NET's own ReflectionOnly mode
+     behaves as il2wasm does (PendingPrograms/f741; a fix means patching one library, the owner's call).
    - ImageSharp's WebP output: check it against 64-bit .NET.
    - Cases that need native libraries.
 
