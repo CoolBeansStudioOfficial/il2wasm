@@ -81,6 +81,41 @@ public static class StoreKinds
     public static IGroupFacts For(ProgramSolution? sol, IReadOnlyList<TypeDesc> constructed) =>
         Off ? NoGroups.Instance : Provider != null ? Provider(sol, constructed) : SimpleGroups.Build(sol, constructed);
 
+    static readonly bool s_noElementSlots = Environment.GetEnvironmentVariable("IL2WASM_NO_ELEMENT_SLOTS") == "1";
+
+    /// <summary>A store through an address (a struct's field, StInd) whose address is a slot of an element of an array
+    /// of structs: `ldelema S` (S a value type), then fields of structs. Such an array is of exactly the type S[] (an
+    /// array of a value type is no other array's), so the slot is Inside exactly when S[]'s elements are
+    /// (IGroupFacts.IsInsideElements, a property of the array type): when they are not, the run time's question
+    /// (Rt.SlotOwner, of an object of a type with no component) answers no object, and the store is the plain one.
+    /// SharedArrayPool's `tlsBuckets[i].Array = buffer` (every interpolated string's rent and return) asked it each time.
+    /// True: the store's slot is in no Inside slot. IL2WASM_NO_ELEMENT_SLOTS=1: never (the run time asks, as before).</summary>
+    public static bool InPlainElement(IGroupFacts g, Node store)
+    {
+        // (a struct stored as an element: `stelem S` is into an S[] as `ldelema S` is)
+        if (store.Op == Opc.StElem) return !s_noElementSlots && store.X is TypeDesc et && PlainStructArray(g, et);
+        if (store.Op is not (Opc.StFld or Opc.StInd) || store.A.Length < 2) return false;
+        // (a store of a struct's field: the struct is this element or a struct field of it)
+        if (store.Op == Opc.StFld && (store.X is not FieldDesc sf || !sf.OwningType.IsValueType)) return false;
+        return PlainElementAddress(g, store.A[0]);
+    }
+
+    /// <summary>The address (of a struct, or of a slot) is in an element of an array of structs whose elements are not
+    /// Inside (see InPlainElement): a whole struct stored or cleared there (StInd, StObj, InitObj) copies its references
+    /// as plain stores.</summary>
+    public static bool PlainElementAddress(IGroupFacts g, Node addr)
+    {
+        if (s_noElementSlots || addr.Kind == VK.Ref) return false;
+        var a = addr;
+        // (the fields of structs the address goes through, to the element's own address)
+        while (a.Op == Opc.LdFldA && a.A.Length == 1 && a.A[0].Kind != VK.Ref && a.X is FieldDesc { IsStatic: false } f && f.OwningType.IsValueType) a = a.A[0];
+        return a.Op == Opc.LdElemA && a.X is TypeDesc et && PlainStructArray(g, et);
+    }
+
+    static bool PlainStructArray(IGroupFacts g, TypeDesc et) =>
+        et.IsValueType && !et.IsPrimitive && !et.IsEnum && !et.IsCanonicalSubtype(CanonicalFormKind.Any) && !et.ContainsSignatureVariables()
+        && !g.IsInsideElements(et.MakeArrayType());
+
     /// <summary>A store of a reference value at this node (the value stored, and the slot's type); null when the node is
     /// no such store.</summary>
     public static (Node Value, TypeDesc SlotType)? RefStore(Node n) => n.Op switch
@@ -156,6 +191,7 @@ sealed class SimpleGroups : IGroupFacts
                 // (through an object: the field's own answer. Through an address it is a struct's field, wherever the
                 // struct is: no reference inside a struct is an edge here, so it is a plain counted reference)
                 if (n.A[0].Kind == VK.Ref) return IsInsideField((FieldDesc)n.X!) ? StoreKind.Link : StoreKind.Plain;
+                if (StoreKinds.InPlainElement(this, n)) return StoreKind.Plain;
                 // (through an address: a struct's field, wherever the struct is, which may be an Inside slot's leaf)
                 return AddressStoreMayLink(((FieldDesc)n.X!).FieldType) ? StoreKind.LinkAt : StoreKind.Plain;
             case Opc.StElem when n.A[2].Kind == VK.Ref:
@@ -166,7 +202,7 @@ sealed class SimpleGroups : IGroupFacts
                 return _cycleTypes.Any(c => c is ArrayType && c.CanCastTo(at)) ? StoreKind.Link : StoreKind.Plain;
             }
             case Opc.StInd when n.A[1].Kind == VK.Ref:
-                return AddressStoreMayLink(n.Type!) ? StoreKind.LinkAt : StoreKind.Plain;
+                return AddressStoreMayLink(n.Type!) && !StoreKinds.InPlainElement(this, n) ? StoreKind.LinkAt : StoreKind.Plain;
         }
         return StoreKind.Plain;
     }

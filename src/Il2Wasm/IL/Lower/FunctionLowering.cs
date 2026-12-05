@@ -135,7 +135,7 @@ sealed partial class FunctionLowering
         int dst = E.AddLocal(ValType.I32);
         E.Get(addr); if (offset != 0) { E.I32(offset); E.Op(WOp.I32Add); }
         E.Set(dst);
-        if (C.LinksLeaves(t))
+        if (C.LinksLeaves(t) && !(site.Op is Opc.StInd or Opc.StFld or Opc.StElem && Il2Wasm.IL.Memory.StoreKinds.InPlainElement(C.Groups, site)))
         {
             // (a struct whose references may land in Inside slots: each stored through its address, Lower/Groups.cs;
             // the copy counts its own, so a moved value's counts go)
@@ -1062,7 +1062,7 @@ sealed partial class FunctionLowering
                 var t = (TypeDesc)n.X!;
                 int a = E.AddLocal(ValType.I32);
                 Get(n.A[0]); E.Set(a);
-                if (Kinds.Of(t) == VK.Struct && C.LinksLeaves(t)) { E.Get(a); E.Call(C.ClearLinkedFn(t)); }
+                if (Kinds.Of(t) == VK.Struct && C.LinksLeaves(t) && !Il2Wasm.IL.Memory.StoreKinds.PlainElementAddress(C.Groups, n.A[0])) { E.Get(a); E.Call(C.ClearLinkedFn(t)); }
                 else if (Kinds.Of(t) == VK.Struct)
                 {
                     if (Kinds.Counted(t)) { E.Get(a); StructCounts(t, false); }

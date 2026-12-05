@@ -2937,6 +2937,8 @@ public sealed class GroupFactsAdapter : IGroupFacts
                 // that holds for an inlined copy too)
                 return n.X is TypeDesc et && Il2Wasm.IL.Ir.Kinds.Of(et) == VK.Ref && ArrayMayLink(n.A[0].Type) ? Linked(m, n, k) : StoreKind.Plain;
         }
+        // (a slot of an element of an array of structs whose elements are not Inside: StoreKinds.InPlainElement)
+        if (StoreKinds.InPlainElement(this, n)) return StoreKind.Plain;
         // (a node the analysis did not see: by the value's type alone, as the default does)
         if (!_g.Knows(m, n))
             return StoreKinds.RefStore(n) is { } rs && AddressStoreMayLink(n.Op == Opc.StInd && n.A[0].Type is ByRefType b ? b.ParameterType : rs.SlotType) ? StoreKind.LinkAt : StoreKind.Plain;
