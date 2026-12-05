@@ -244,6 +244,8 @@ public sealed partial class Importer
             _slotOf[v] = _body.Vars.Count;
             _body.Vars.Add(new Var { Kind = VK.Struct, Type = VarType(v), InFrame = v >= _nArgs, ArgIndex = v < _nArgs ? v : -1 });
         }
+        // (a primitive whose addresses are only its own methods' this: SSA, each address a copy, CopyThis.cs)
+        var copyThis = FindCopyThis();
         var rd = new ILReader(_code);
         while (rd.HasNext)
         {
@@ -265,6 +267,7 @@ public sealed partial class Importer
                 default: rd.Skip(op); break;
             }
             if (v < 0) continue;
+            if (addr && copyThis.Contains(v)) continue;
             if (addr)
             {
                 if (!_slotOf.TryGetValue(v, out int si)) { _slotOf[v] = si = _body.Vars.Count; _body.Vars.Add(new Var { Kind = Kinds.Of(VarType(v)), Type = VarType(v) }); }
@@ -284,6 +287,14 @@ public sealed partial class Importer
         FilterSlots();
         // il-runtime: a pinned local holds its object (Pinning.cs)
         PinSlots();
+        // (the copies' variables, for those still SSA; one that is a frame variable for another reason has its address
+        // taken as before, so it is in the frame)
+        foreach (int v in copyThis)
+        {
+            if (_slotOf.TryGetValue(v, out int si)) { if (_body.Vars[si].ArgIndex < 0) _body.Vars[si].InFrame = true; continue; }
+            _copyThis[v] = _body.Vars.Count;
+            _body.Vars.Add(new Var { Kind = Kinds.Of(VarType(v)), Type = VarType(v), InFrame = true });
+        }
     }
 
     // ---------------------------------------------------------------- the control flow graph
@@ -714,6 +725,14 @@ public sealed partial class Importer
 
         Node Address(int v)
         {
+            // (a copy for the call it is the this of: CopyThis.cs)
+            if (I._copyThis.TryGetValue(v, out int copy))
+            {
+                var st = Add(Opc.VarSt, VK.Void, StackType.None, null, Coerce(LoadVar(v), I.VarType(v))); st.I = copy;
+                var ca = Add(Opc.LocA, VK.Ptr, StackType.ByRef, I.VarType(v).MakeByRefType());
+                ca.I = copy;
+                return ca;
+            }
             var t = I.VarType(v);
             var n = Add(Opc.LocA, VK.Ptr, StackType.ByRef, t.MakeByRefType());
             n.I = I._slotOf[v];
