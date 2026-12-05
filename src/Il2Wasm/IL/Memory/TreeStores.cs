@@ -33,8 +33,132 @@ public sealed partial class ProgramSolution
 {
     sealed partial class GroupBuilder
     {
-        // (a value's state in a builder: Old, made before the call or by code that is no builder; New; Mixed, either)
-        const byte TOld = 0, TNew = 1, TMixed = 2;
+        // (a value's state in a builder: Old, made before the call or by code that is no builder; New; Mixed, either;
+        // NewRead, read out of a new object through a field or element into which some builder stored an old value: new,
+        // or an old object of a type on no cycle or a persistent static's, which a store must treat as both)
+        const byte TOld = 0, TNew = 1, TMixed = 2, TNewRead = 3;
+
+        // (the fields and element types into which a builder stored an old value that is not inert: a read of one out of a
+        // new object is NewRead. They only grow; a read taken as New before its key was added makes every tree store
+        // checked again at the end, RecheckTreeStores)
+        readonly HashSet<FieldDesc> _oldIntoFields = new();
+        readonly HashSet<TypeDesc> _oldIntoElems = new();
+        readonly HashSet<FieldDesc> _readNewFields = new();
+        readonly HashSet<TypeDesc> _readNewElems = new();
+        bool _treeStale;
+        readonly List<(Site S, MethodDesc M, Body B, Node V, int Vi)> _treeSites = [];
+
+        static bool ElemsRelated(TypeDesc a, TypeDesc b) =>
+            a == b || a.IsObject || b.IsObject || a.IsInterface || b.IsInterface || a.IsGenericParameter || b.IsGenericParameter || a.IsValueType || b.IsValueType
+            || a is ArrayType || b is ArrayType || a.CanCastTo(b) || b.CanCastTo(a);
+
+        bool OldIntoField(FieldDesc f, bool read)
+        {
+            f = f.GetTypicalFieldDefinition();
+            if (_oldIntoFields.Contains(f)) return true;
+            if (read) _readNewFields.Add(f);
+            return false;
+        }
+
+        bool OldIntoElem(TypeDesc? e, bool read)
+        {
+            if (e == null) return true;
+            foreach (var o in _oldIntoElems) if (ElemsRelated(o, e)) return true;
+            if (read) _readNewElems.Add(e);
+            return false;
+        }
+
+        void RecordOldIntoField(FieldDesc f)
+        {
+            f = f.GetTypicalFieldDefinition();
+            if (!_oldIntoFields.Add(f)) return;
+            if (_readNewFields.Contains(f)) _treeStale = true;
+        }
+
+        void RecordOldIntoElem(TypeDesc? e)
+        {
+            e ??= _all[0].Context.GetWellKnownType(WellKnownType.Object);
+            if (!_oldIntoElems.Add(e)) return;
+            foreach (var r in _readNewElems) if (ElemsRelated(r, e)) { _treeStale = true; break; }
+        }
+
+        /// <summary>The tree stores found by the bodies' proofs, checked again with the final sets of fields and elements
+        /// that hold old values (a read the first check took as New may have been NewRead): a store no longer proven falls
+        /// back. Called once, after every body's proofs and before the unproven stores close their hubs.</summary>
+        internal void RecheckTreeStores()
+        {
+            for (int round = 0; _treeStale && _treeSites.Count > 0; round++)
+            {
+                _treeStale = false;
+                _closed.Clear(); _argClosed.Clear(); _closedBodies = 0;
+                bool last = round >= 8;
+                foreach (var t in _treeSites)
+                {
+                    if (t.S.Reason != StoreReason.Tree) continue;
+                    if (last || !TreeStore(t.M, t.B, t.S.N, t.V, t.Vi)) t.S.Reason = StoreReason.Fallback;
+                }
+                if (last) break;
+            }
+        }
+
+        /// <summary>An old value that may go into a new object without making its field or element NewRead: nothing can be
+        /// stored into it (null, a string, an array of values, an empty array: a store into one throws first).</summary>
+        bool Inert(Node v, int depth = 0)
+        {
+            if (v.Op == Opc.LdNull || v.Kind != VK.Ref) return true;
+            if (v.Type is { IsString: true }) return true;
+            if (v.Type is ArrayType { ElementType: var et } && !Il2Wasm.IL.Ir.Kinds.Counted(et)) return true;
+            if (depth > 4) return false;
+            switch (v.Op)
+            {
+                case Opc.CastClass or Opc.IsInst when v.A.Length > 0: return Inert(v.A[0], depth + 1);
+                case Opc.LdSFld when v.X is FieldDesc f: return EmptyArrayStatic(f);
+                case Opc.Call when v.X is MethodDesc cm && v.A.Length == 0 && (CallKind)v.Sub == CallKind.Direct: return ReturnsEmptyArray(cm, depth + 1);
+                default: return false;
+            }
+        }
+
+        readonly Dictionary<FieldDesc, bool> _emptyStatics = new();
+        readonly Dictionary<MethodDesc, bool> _emptyReturns = new();
+
+        /// <summary>A persistent static (only its static constructor stores it, once) whose one store is a new array of length 0.</summary>
+        bool EmptyArrayStatic(FieldDesc f)
+        {
+            if (_emptyStatics.TryGetValue(f, out bool r)) return r;
+            _emptyStatics[f] = false;
+            r = false;
+            if (f.IsStatic && f.IsInitOnly && !f.IsThreadStatic && f.FieldType is ArrayType && S.Persistent(f) && f.OwningType.GetStaticConstructor() is { } cctor && S.HeldBody(cctor) is { } body)
+            {
+                int stores = 0; bool empty = true;
+                foreach (var b in body.Blocks)
+                    foreach (var n in b.Code)
+                        if (n.Op == Opc.StSFld && n.X is FieldDesc sf && sf == f)
+                        {
+                            stores++;
+                            var v = n.A[^1];
+                            if (!(v.Op == Opc.NewArr && v.A.Length == 1 && v.A[0].Op == Opc.Const && v.A[0].I == 0)) empty = false;
+                        }
+                r = stores == 1 && empty;
+            }
+            return _emptyStatics[f] = r;
+        }
+
+        /// <summary>Every return of the method (no arguments) is an empty array (Array.Empty&lt;T&gt;).</summary>
+        bool ReturnsEmptyArray(MethodDesc m, int depth)
+        {
+            if (_emptyReturns.TryGetValue(m, out bool r)) return r;
+            _emptyReturns[m] = false;
+            r = false;
+            if (m.Signature.ReturnType is ArrayType && S.HeldBody(m) is { } body)
+            {
+                r = true; bool any = false;
+                foreach (var b in body.Blocks)
+                    foreach (var n in b.Code)
+                        if (n.Op == Opc.Ret) { any = true; if (n.A.Length != 1 || !Inert(n.A[0], depth)) r = false; }
+                r &= any;
+            }
+            return _emptyReturns[m] = r;
+        }
 
         bool[]? _onCycle;
 
@@ -179,9 +303,10 @@ public sealed partial class ProgramSolution
                     case Opc.LdNull or Opc.LdStr or Opc.LdSFld or Opc.CatchVal or Opc.VarLd or Opc.TypeOf or Opc.LdToken: return TOld;
                     case Opc.NewObj when n.Type is { IsValueType: false } && !(n.Type?.IsDelegate ?? false): return TNew;
                     case Opc.NewArr: return TNew;
-                    case Opc.LdFld or Opc.LdElem when n.A.Length > 0 && n.A[0].Kind == VK.Ref: return T(n.A[0]);
-                    case Opc.LdFld when n.A.Length > 0: return AddrState(n.A[0]);
-                    case Opc.LdInd or Opc.LdObj when n.A.Length > 0: return AddrState(n.A[0]);
+                    case Opc.LdFld when n.A.Length > 0 && n.A[0].Kind == VK.Ref: return Read(T(n.A[0]), n.X as FieldDesc, null, true);
+                    case Opc.LdElem when n.A.Length > 0 && n.A[0].Kind == VK.Ref: return Read(T(n.A[0]), null, ElemOf(n.A[0]), true);
+                    case Opc.LdFld when n.A.Length > 0: return AddrState(n.A[0], true);
+                    case Opc.LdInd or Opc.LdObj when n.A.Length > 0: return AddrState(n.A[0], true);
                     case Opc.CastClass or Opc.IsInst when n.A.Length > 0: return T(n.A[0]);
                     case Opc.Call when n.X is MethodDesc cm: return CallResult(n, cm);
                     default:
@@ -190,14 +315,47 @@ public sealed partial class ProgramSolution
                 }
             }
 
-            /// <summary>The state of the object an address is in (an object's field or element), Mixed when not placed.</summary>
-            byte AddrState(Node a)
+            static TypeDesc? ElemOf(Node arr) => arr.Type is ArrayType at ? at.ElementType : null;
+
+            /// <summary>What a read out of an object in state c gives, through field f or an element of type e: out of a new
+            /// object, New unless some builder stored an old value there (NewRead); out of an old one, Old; else Mixed.</summary>
+            byte Read(byte c, FieldDesc? f, TypeDesc? e, bool read)
+            {
+                if (c == TOld) return TOld;
+                if (c != TNew) return TMixed;
+                bool old = f != null ? G.OldIntoField(f, read) : G.OldIntoElem(e, read);
+                return old ? TNewRead : TNew;
+            }
+
+            /// <summary>The state of what is at an address (a field's or element's value, or the struct there): Mixed when
+            /// not placed. A struct field of a struct field goes through the outer one.</summary>
+            byte AddrState(Node a, bool read = false)
             {
                 switch (a.Op)
                 {
-                    case Opc.LdFldA or Opc.LdElemA when a.A.Length > 0: return a.A[0].Kind == VK.Ref ? T(a.A[0]) : AddrState(a.A[0]);
+                    case Opc.LdFldA when a.A.Length > 0:
+                    {
+                        byte c = a.A[0].Kind == VK.Ref ? T(a.A[0]) : AddrState(a.A[0], read);
+                        return a.X is FieldDesc f ? Read(c, f, null, read) : TMixed;
+                    }
+                    case Opc.LdElemA when a.A.Length > 0:
+                        return Read(a.A[0].Kind == VK.Ref ? T(a.A[0]) : TMixed, null, ElemOf(a.A[0]), read);
                     case Opc.LdSFldA: return TOld;
                     default: return TMixed;
+                }
+            }
+
+            /// <summary>The object state of the container a store through the address writes, and the key it writes.</summary>
+            (byte C, FieldDesc? F, TypeDesc? E, bool Elem) AddrTarget(Node a)
+            {
+                switch (a.Op)
+                {
+                    case Opc.LdFldA when a.A.Length > 0 && a.X is FieldDesc f:
+                        return (a.A[0].Kind == VK.Ref ? T(a.A[0]) : AddrState(a.A[0], true), f, null, false);
+                    case Opc.LdElemA when a.A.Length > 0:
+                        return (a.A[0].Kind == VK.Ref ? T(a.A[0]) : TMixed, null, ElemOf(a.A[0]), true);
+                    case Opc.LdSFldA: return (TOld, null, null, false);
+                    default: return (TMixed, null, null, false);
                 }
             }
 
@@ -217,7 +375,7 @@ public sealed partial class ProgramSolution
                 return mask;
             }
 
-            bool AnyMixedArg(Node n) { foreach (var a in n.A) if (a.Kind == VK.Ref && T(a) == TMixed) return true; return false; }
+            bool AnyMixedArg(Node n) { foreach (var a in n.A) if (a.Kind == VK.Ref && T(a) is TMixed or TNewRead) return true; return false; }
 
             byte CallResult(Node n, MethodDesc cm)
             {
@@ -243,9 +401,9 @@ public sealed partial class ProgramSolution
                 if (v.Op == Opc.LdNull || v.Kind != VK.Ref && !(v.Kind == VK.Struct && Il2Wasm.IL.Ir.Kinds.Counted(v.Type!))) return true;
                 if (v.Kind == VK.Struct) return !G.Relevant(v.Type) && !StructHolds(v.Type!);
                 byte t = T(v);
-                if (t == TNew) return true;
+                if (t is TNew or TNewRead) return true;
                 if (t == TMixed) return false;
-                return !G.Relevant(v.Type) || PersistentRead(v, 0);
+                return !G.Relevant(v.Type) || PersistentRead(v, 0) || G.Inert(v);
             }
 
             /// <summary>A struct whose references are all of types on no cycle (it is a value: it has no identity to share).</summary>
@@ -267,14 +425,30 @@ public sealed partial class ProgramSolution
                 };
             }
 
-            /// <summary>A store of v into an object in state c.</summary>
-            bool Store(byte c, Node v)
+            /// <summary>A store of v into an object in state c, through field f or an element of type e (Elem). An old value
+            /// stored into an object that may be new is recorded against its key, unless it is inert.</summary>
+            bool Store(byte c, Node v, FieldDesc? f, TypeDesc? e, bool elem, Node? path = null)
             {
                 byte t = v.Kind == VK.Ref ? T(v) : TOld;
                 if (v.Op == Opc.LdNull) return true;
-                if (t != TOld && c != TNew) return false;        // (a new object escapes)
+                if (t != TOld && c != TNew) return false;        // (a new object escapes, or may)
                 if (c == TOld) return true;
-                return FitsNew(v);
+                if (c == TMixed) return false;
+                if (!FitsNew(v)) return false;
+                if (t == TOld && v.Kind is VK.Ref or VK.Struct && !(v.Kind == VK.Ref && G.Inert(v)))
+                {
+                    if (f != null) G.RecordOldIntoField(f);
+                    else if (elem) G.RecordOldIntoElem(e);
+                    else return false;
+                    // (through an address: the struct fields and elements on the way are keys of what was stored too)
+                    for (var a = path; a != null && a.A.Length > 0; a = a.A[0].Kind == VK.Ref ? null : a.A[0])
+                    {
+                        if (a.Op == Opc.LdFldA && a.X is FieldDesc pf) G.RecordOldIntoField(pf);
+                        else if (a.Op == Opc.LdElemA) G.RecordOldIntoElem(ElemOf(a.A[0]));
+                        else break;
+                    }
+                }
+                return true;
             }
 
             bool Check(Node n)
@@ -282,11 +456,15 @@ public sealed partial class ProgramSolution
                 switch (n.Op)
                 {
                     case Opc.StFld when n.A.Length > 1:
-                        return Store(n.A[0].Kind == VK.Ref ? T(n.A[0]) : AddrState(n.A[0]), n.A[1]);
+                        return Store(n.A[0].Kind == VK.Ref ? T(n.A[0]) : AddrState(n.A[0], true), n.A[1], n.X as FieldDesc, null, false, n.A[0].Kind == VK.Ref ? null : n.A[0]);
                     case Opc.StElem when n.A.Length > 2:
-                        return Store(T(n.A[0]), n.A[2]);
+                        return Store(T(n.A[0]), n.A[2], null, ElemOf(n.A[0]), true);
                     case Opc.StInd when n.A.Length > 1:
-                        return n.A[1].Kind is not (VK.Ref or VK.Struct) || Store(AddrState(n.A[0]), n.A[1]);
+                    {
+                        if (n.A[1].Kind is not (VK.Ref or VK.Struct)) return true;
+                        var (c, f, e, isElem) = AddrTarget(n.A[0]);
+                        return Store(c, n.A[1], f, e, isElem, n.A[0].A.Length > 0 && n.A[0].A[0].Kind != VK.Ref ? n.A[0].A[0] : null);
+                    }
                     case Opc.StSFld when n.A.Length > 0:
                         return n.A[^1].Kind != VK.Ref || T(n.A[^1]) == TOld;
                     case Opc.VarSt when n.A.Length > 0:
@@ -307,17 +485,24 @@ public sealed partial class ProgramSolution
                     }
                     case Opc.Call when n.X is MethodDesc cm:
                     {
-                        int role0 = ArrayCopyRole(cm, 0);
-                        if (role0 != 0)
+                        int role0 = ArrayCopyRole(cm, 0), move0 = BodyScan.MoveRole(cm, 0);
+                        if (role0 != 0 || move0 != 0 || BodyScan.MoveRole(cm, 1) != 0)
                         {
-                            // (Array.Copy: the source array's elements into the destination's)
+                            // (Array.Copy and the runtime's item moves: the source array's elements into the destination's;
+                            // GrowInto also stores the destination into its container's slot, a store of it into the container)
                             int si = 0, di = cm.Signature.Length == 3 ? 1 : 2;
+                            if (role0 == 0) { si = move0 == 3 ? 1 : 0; di = 2; }
                             if (n.A.Length <= di) return false;
+                            if (move0 == 3 && !Store(T(n.A[0]), n.A[di], null, null, false)) return false;
                             byte src = T(n.A[si]), dst = T(n.A[di]);
+                            if (src is TMixed or TNewRead || dst is TMixed or TNewRead) return false;
                             if (src != TOld && dst != TNew) return false;
                             if (dst == TOld) return true;
-                            if (dst == TMixed) return false;
-                            return src == TNew || n.A[di].Type is ArrayType at && !G.Relevant(at.ElementType);
+                            // (the source's elements into a new array: a new source's are new or fit it (NewRead: Read's key
+                            // covers them), an old source's are old, recorded against the destination's elements)
+                            if (src == TNew) { if (G.OldIntoElem(ElemOf(n.A[si]), true)) G.RecordOldIntoElem(ElemOf(n.A[di])); return true; }
+                            if (n.A[di].Type is ArrayType at && !G.Relevant(at.ElementType)) { G.RecordOldIntoElem(at.ElementType); return true; }
+                            return false;
                         }
                         ulong mask = ArgMask(n, 0);
                         if (mask == 0) return true;
@@ -413,13 +598,15 @@ public sealed partial class ProgramSolution
         {
             if (_argClosed.TryGetValue((m, i), out bool r)) return r;
             _argClosed[(m, i)] = false;
-            r = !m.IsVirtual && !m.IsConstructor && S._externalParams is { } ext && !ext.Contains(m) && S.ExternalRoots is { } roots && !roots.Contains(m);
+            r = !m.IsConstructor && S._externalParams is { } ext && !ext.Contains(m) && S.ExternalRoots is { } roots && !roots.Contains(m);
             var sites = _treeCalls?.GetValueOrDefault(m) ?? [];
+            // (a virtual method: also every slot call that may run it, and none whose address is taken under its name)
+            if (r && m.IsVirtual) { if (VirtualSites(m) is { } vs) sites = [.. sites, .. vs]; else r = false; }
             if (r && sites.Count == 0) r = false;
             if (r)
                 foreach (var (caller, call) in sites)
                 {
-                    if (call.Op != Opc.Call || call.Sub != (byte)CallKind.Direct || i >= call.A.Length || S.HeldBody(caller) is not { } cb) { r = false; break; }
+                    if (call.Op != Opc.Call || call.Sub != (byte)CallKind.Direct && !m.IsVirtual || i >= call.A.Length || S.HeldBody(caller) is not { } cb) { r = false; break; }
                     var a = call.A[i];
                     if (a.Op == Opc.Call) { if (!BuilderResultOnlyFor(caller, cb, a, call, i)) { r = false; break; } continue; }
                     if (a.Op == Opc.Arg && ArgClosed(caller, (int)a.I) && ParamUsesOk(caller, cb, a)) continue;
@@ -429,9 +616,39 @@ public sealed partial class ProgramSolution
         }
 
         Dictionary<MethodDesc, List<(MethodDesc Caller, Node Call)>>? _treeCalls;
+        Dictionary<MethodDesc, List<(MethodDesc Caller, Node Call)>>? _virtualCalls;
+        HashSet<string>? _addressTakenNames;
 
-        /// <summary>The parameter's uses: each the value of a store or an argument of a call (both proven at their own
-        /// sites: a store is a site, a call's parameter is ArgClosed), at most one on any path.</summary>
+        /// <summary>The slot calls (not direct) of the whole program that may run m (CallTargets: complete, the slot's
+        /// every implementation when the receiver's types are not known). Null when a method of m's name has its address
+        /// taken (a delegate may call it with anything).</summary>
+        List<(MethodDesc Caller, Node Call)>? VirtualSites(MethodDesc m)
+        {
+            if (_virtualCalls == null)
+            {
+                _virtualCalls = new();
+                _addressTakenNames = new(StringComparer.Ordinal);
+                foreach (var cm in S.Methods.Items)
+                {
+                    if (S.HeldBody(cm) is not { } body) continue;
+                    foreach (var b in body.Blocks)
+                        foreach (var n in b.Code)
+                        {
+                            if (n.Op is Opc.LdFtn or Opc.LdVirtFtn && n.X is MethodDesc fm) _addressTakenNames.Add(fm.GetName());
+                            if (n.Op != Opc.Call || (CallKind)n.Sub == CallKind.Direct || n.X is not MethodDesc) continue;
+                            var ts = S.CallTargetsOf(cm, n.Id) ?? S.CallTargets(n);
+                            foreach (var t in ts) { if (!_virtualCalls.TryGetValue(t, out var l)) _virtualCalls[t] = l = []; l.Add((cm, n)); }
+                        }
+                }
+            }
+            if (_addressTakenNames!.Contains(m.GetName())) return null;
+            return _virtualCalls.GetValueOrDefault(m) ?? [];
+        }
+
+        /// <summary>The parameter's uses: each the value of a store or an argument of a call, at most one on any path
+        /// (so on the way to any one of them nothing else used it), none in a protected region (a handler could reach a
+        /// second one after the first), and no call given it twice. What a callee does with it is the callee's own
+        /// sites' proof.</summary>
         bool ParamUsesOk(MethodDesc m, Body b, Node p)
         {
             var uses = new List<Node>();
@@ -442,13 +659,19 @@ public sealed partial class ProgramSolution
                 {
                     Opc.StFld => j == 1,
                     Opc.StElem => j == 2,
-                    Opc.Call => u.Sub == (byte)CallKind.Direct && u.X is MethodDesc c && ArgClosed(c, j),
+                    Opc.Call => u.X is MethodDesc,
                     _ => false,
                 };
-                if (!ok) return false;
+                if (!ok || uses.Contains(u) || InTry(u.Block)) return false;
                 uses.Add(u);
             }
             return AtMostOnce(uses);
+        }
+
+        static bool InTry(Block b)
+        {
+            for (var r = b.Region; r != null; r = r.Parent) if (r.Kind == RegionKind.Try) return true;
+            return false;
         }
 
         /// <summary>No path runs through two of the nodes (nor through one twice: no loop around it).</summary>

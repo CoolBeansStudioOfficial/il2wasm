@@ -197,6 +197,8 @@ public sealed partial class ProgramSolution
     /// <summary>The cycle groups (Groups.cs), once computed for this solve.</summary>
     public GroupFacts? GroupFacts { get; private set; }
     static readonly bool s_simpleGroups = Environment.GetEnvironmentVariable("IL2WASM_SIMPLE_GROUPS") == "1";
+    static readonly bool s_noMoveRoles = Environment.GetEnvironmentVariable("IL2WASM_NO_MOVE_ROLES") == "1";
+    static readonly bool s_noHoldsCalls = Environment.GetEnvironmentVariable("IL2WASM_NO_HOLDS_CALLS") == "1";
 
     // ------------------------------------------------------------------ the type sets' side (TypeSets.cs's state)
 
@@ -237,7 +239,7 @@ public sealed partial class ProgramSolution
         int id = VarId(st, new Var(VarKind.Key, null, 0, k));
         if (st.WrittenThrough.Contains(id) || !exceptCopies && st.CopiedInto.Contains(id)) return true;
         _writtenThroughSlots ??= st.WrittenThrough.Where(w => st.Vars[w].Key.Kind is KeyKind.Slot or KeyKind.Elem).OrderBy(w => w).ToList();
-        foreach (int w in _writtenThroughSlots) if (w != id && KeysMayAlias(st, id, w)) { if (Groups.Trace == "3") Console.Error.WriteLine($"groups: {k} written through as {st.Vars[w].Key}"); return true; }
+        foreach (int w in _writtenThroughSlots) if (w != id && KeysMayAlias(st, id, w)) return true;
         if (!exceptCopies)
         {
             _copiedIntoSlots ??= st.CopiedInto.OrderBy(w => w).ToList();
@@ -1202,7 +1204,11 @@ public sealed partial class ProgramSolution
                 // keep apart: CopiedInto): a block move into the destination, whose site the proofs see: into a fresh array, (d))
                 if (!ProgramSolution.s_noCopySites && G.S.ArrayCopyOperands(M, cm, n) is { } cops)
                 {
-                    Add(n, Shape.Move, G.ElemHubsOf(cops.Dst.Type), cops.Dst, null, null);
+                    // (the destination's element hubs: of the array types the type sets give it, else of its static type's cone)
+                    Hub[] dh = G.S.ExactTypes(M, cops.Dst) is { } dts && dts.ToList() is { } dl && dl.All(x => x is ArrayType)
+                        ? [.. dl.Select(x => G._elemHubs.GetValueOrDefault(x)).Where(h => h != null).Select(h => h!)]
+                        : G.ElemHubsOf(cops.Dst.Type);
+                    Add(n, Shape.Move, dh, cops.Dst, null, null);
                     return;
                 }
                 // (inside Buffer.Memmove<T> itself the move is its callers': their calls are the sites)
@@ -1269,7 +1275,7 @@ public sealed partial class ProgramSolution
                     {
                         G._treeCalls ??= _calls;
                         int vi = s.N.Op == Opc.StFld ? 1 : 2;
-                        if (s.N.A.Length > vi && s.N.A[vi] == v && G.TreeStore(M, B, s.N, v, vi)) { s.Reason = StoreReason.Tree; continue; }
+                        if (s.N.A.Length > vi && s.N.A[vi] == v && G.TreeStore(M, B, s.N, v, vi)) { s.Reason = StoreReason.Tree; G._treeSites.Add((s, M, B, v, vi)); continue; }
                     }
                 }
             }
@@ -1483,6 +1489,12 @@ public sealed partial class ProgramSolution
                                 // (Array.Copy reads its source and stores into its destination: it keeps both in)
                                 if (role == 2) st[o] = false;
                                 continue;
+                            case Opc.Call when !s_noMoveRoles && n.X is MethodDesc mc && MoveRole(mc, j) is int mrole && mrole > 0 && (mrole != 2 || !IsGrowInto(mc) || GrowIntoReturns(n)):
+                                // (the runtime's moves of a list's items, Rt.MoveRange, MoveRotated and GrowInto: as Array.Copy, the
+                                // destination filled; GrowInto also stores the destination into its container's slot, so its
+                                // destination stays in only when a call that did so returns at once)
+                                if (mrole >= 2) st[o] = false;
+                                continue;
                         }
                         st.Remove(o);
                     }
@@ -1515,6 +1527,47 @@ public sealed partial class ProgramSolution
                         return v.A.Length > 0;
                     default: return false;
                 }
+            }
+
+            /// <summary>The runtime's item moves (Il2Wasm.Runtime.Rt): MoveRange(from, i, to, j, n), MoveRotated(from, head, to, n),
+            /// GrowInto(container, old, fresh, n): 1 for the source, 2 for the destination, 3 for GrowInto's container, 0 else.</summary>
+            internal static int MoveRole(MethodDesc m, int j)
+            {
+                if (m.OwningType is not MetadataType { } t || t.GetName() != "Rt" || t.GetNamespace() != "Il2Wasm.Runtime" || !m.Signature.IsStatic) return 0;
+                return (m.GetName(), m.Signature.Length, j) switch
+                {
+                    ("MoveRange", 5, 0) or ("MoveRotated", 4, 0) or ("GrowInto", 4, 1) => 1,
+                    ("MoveRange", 5, 2) or ("MoveRotated", 4, 2) or ("GrowInto", 4, 2) => 2,
+                    ("GrowInto", 4, 0) => 3,
+                    _ => 0,
+                };
+            }
+
+            static bool IsGrowInto(MethodDesc m) => m.GetName() == "GrowInto" && MoveRole(m, 0) == 3;
+
+            /// <summary>The call's result (GrowInto's: true when it moved the items and stored the new array) is only a
+            /// branch's condition, and the way it takes on true is a block that only returns, with no value.</summary>
+            bool GrowIntoReturns(Node call)
+            {
+                Node? cond = null; bool onTrue = true;
+                foreach (var (u, j) in UsersOf(call))
+                {
+                    if (u.Op is Opc.Retain or Opc.Release) continue;
+                    if (cond != null) return false;
+                    if (u.Op == Opc.BrIf) { cond = u; continue; }
+                    if (u.Op == Opc.Cmp && u.A.Length == 2 && u.A[1 - j].Op == Opc.Const && u.A[1 - j].I == 0 && (CmpOp)u.Sub is CmpOp.Eq or CmpOp.Ne)
+                    {
+                        var us = UsersOf(u).Where(x => x.Item1.Op is not (Opc.Retain or Opc.Release)).ToList();
+                        if (us.Count != 1 || us[0].Item1.Op != Opc.BrIf) return false;
+                        onTrue = (CmpOp)u.Sub == CmpOp.Ne;
+                        cond = us[0].Item1;
+                        continue;
+                    }
+                    return false;
+                }
+                if (cond == null || cond.Block.Succs.Count != 2 || cond.Block.Term != cond) return false;
+                var to = cond.Block.Succs[onTrue ? 0 : 1];
+                return to.Phis.Count == 0 && to.Code.Count == 1 && to.Code[0] is { Op: Opc.Ret, A.Length: 0 } && to.Preds.Count == 1;
             }
 
             /// <summary>Array.Copy and Array.ConstrainedCopy: 1 for the source array argument, 2 for the destination, 0 else.</summary>
@@ -1564,6 +1617,29 @@ public sealed partial class ProgramSolution
                 }
                 foreach (var (u, j) in UsersOf(v))
                 {
+                    // (the uses that fill the object while the flow keeps it fresh: a call that keeps its object in may store
+                    // anything into it; Array.Copy into it stores the source's elements, below x only when the source is x or
+                    // read out of it. IL2WASM_NO_HOLDS_CALLS=1: as before, unsound, c230)
+                    if (!s_noHoldsCalls && u.Op == Opc.Call && u.X is MethodDesc uc)
+                    {
+                        int mr = s_noMoveRoles ? 0 : MoveRole(uc, j);
+                        if (mr == 3) return false;
+                        if (mr == 2)
+                        {
+                            int sb2 = 64;
+                            if (u.A.Length <= 1 || Steps(u.A[IsGrowInto(uc) ? 1 : 0], x, new HashSet<Node>(), ref sb2) >= Inf) return false;
+                            continue;
+                        }
+                        if (ArrayCopyRole(uc, j) == 2)
+                        {
+                            int si = uc.Signature.Length == 3 || uc.Signature.Length == 5 ? 0 : -1;
+                            if (si < 0 || u.A.Length <= si) return false;
+                            int sb = 64;
+                            if (Steps(u.A[si], x, new HashSet<Node>(), ref sb) >= Inf) return false;
+                            continue;
+                        }
+                        if (j == 0 && u.Sub == (byte)CallKind.Direct && G.KeepsArg0(uc)) return false;
+                    }
                     if (j != 0 || u.Op is not (Opc.StFld or Opc.StElem)) continue;
                     var w = u.Op == Opc.StFld ? u.A[1] : u.A[2];
                     if (w.Op == Opc.LdNull || w.Kind is not (VK.Ref or VK.Struct)) continue;
@@ -2398,6 +2474,7 @@ public sealed partial class ProgramSolution
                 foreach (var h in _hubs) if (cut.Split(';').Any(c => h.Name.Contains(c, StringComparison.Ordinal))) { _edges -= _adj[h.Node].Count; _adj[h.Node].Clear(); }
             long graphMs = clock.ElapsedMilliseconds;
             ScanBodies();
+            RecheckTreeStores();
             CloseFromSites();
             SealOwnedArrays();
             long scanMs = clock.ElapsedMilliseconds - graphMs;

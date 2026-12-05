@@ -685,10 +685,7 @@ public sealed partial class ProgramSolution
         bool Rel(TypeDesc? a, TypeDesc b) => a == null || casts.CanCast(a, b) || casts.CanCast(b, a);
         foreach (var (from, to) in list)
             if (Rel(cr, from) && Rel(cw, to) || Rel(cr, to) && Rel(cw, from))
-            {
-                if (ArrayViewUnrelated(r, w, from, to, casts)) continue;
-                if (Environment.GetEnvironmentVariable("IL2WASM_GROUPS_TRACE") == "3") Console.Error.WriteLine($"typesets: {r} ~ {w} by the reinterpretation {from} -> {to}"); return true;
-            }
+                if (!ArrayViewUnrelated(r, w, from, to, casts)) return true;
         return false;
     }
 
@@ -1089,10 +1086,9 @@ public sealed partial class ProgramSolution
         var into = s_noRawStores ? null : RawStoresOf(m);
         if (into is "frame" or "modeled") return;
         if (s_slotsTrace && addr.Type is ByRefType sb && of(value) == null) Console.Error.WriteLine($"typesets: unknown into {(into == "elements" ? "Elem" : "Slot")} {sb.ParameterType} from {m} (address {addr.Op} {addr.X})");
-        if (addr.Type is ByRefType br) { var wk = new Var(VarKind.Key, null, 0, into == "elements" ? MemKey.Elem(br.ParameterType) : MemKey.Slot(SlotTypeOf(addr, br.ParameterType))); Write(st, wk, of(value), enqueue); st.WrittenThrough.Add(VarId(st, wk)); if (s_wtTrace) Console.Error.WriteLine($"typesets: written through {wk.Key} in {m} (address {addr.Op} {addr.X}) refslot={RefSlotApi(m)} ext={_externalParams?.Contains(m)} root={ExternalRoots?.Contains(m)} inner={(addr.A.Length > 0 ? addr.A[0].Op + " " + (AddrOf(m, addr.A[0], st, addrs) is { } ik ? string.Join(",", ik.Items.ToArray().Select(k => k == LocalKey ? "LOCAL" : Keys[k].ToString())) : "?") : "")}"); }
+        if (addr.Type is ByRefType br) { var wk = new Var(VarKind.Key, null, 0, into == "elements" ? MemKey.Elem(br.ParameterType) : MemKey.Slot(SlotTypeOf(addr, br.ParameterType))); Write(st, wk, of(value), enqueue); st.WrittenThrough.Add(VarId(st, wk)); }
         // (a raw pointer: RawRefStore made every slot unknown)
     }
-    static readonly bool s_wtTrace = Environment.GetEnvironmentVariable("IL2WASM_GROUPS_TRACE") == "3";
 
     /// <summary>The type of the location a store through an unplaced reference writes: the reference's own type, or, for
     /// Unsafe.As&lt;TFrom, TTo&gt;(ref x) of two classes where x is a `ref TFrom`, TFrom: the location is x's, declared TFrom,
