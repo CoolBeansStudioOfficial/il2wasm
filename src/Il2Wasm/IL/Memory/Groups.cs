@@ -72,6 +72,10 @@ public static class Groups
     public static readonly bool DownBreak = Flag("IL2WASM_DOWN_BREAK");
     public static readonly bool FreshBreak = Flag("IL2WASM_FRESH_BREAK");
     public static readonly bool IsoBreak = Flag("IL2WASM_ISO_BREAK");
+    /// <summary>IL2WASM_NO_TREE_STORES=1: no tree store (Memory/TreeStores.cs): a store of a builder's new structure is unproven.</summary>
+    public static readonly bool NoTreeStores = NoChainProofs || Flag("IL2WASM_NO_TREE_STORES");
+    /// <summary>IL2WASM_TREE_STORES_BREAK=1 takes every store of a call's result as a tree store (the cycles suite sees the leaks).</summary>
+    public static readonly bool TreeStoresBreak = Flag("IL2WASM_TREE_STORES_BREAK");
 
     /// <summary>The program's groups (null: not computed: the type sets were not solved this round, or switched off).</summary>
     public static GroupFacts? Of(ProgramSolution sol) => sol.GroupFacts;
@@ -104,6 +108,9 @@ public enum StoreReason : byte
     Null,
     /// <summary>The value is a persistent static's object (2.5): a cycle through it frees nothing .NET would free.</summary>
     Persistent,
+    /// <summary>The value is a structure a builder call just made, which refers only to what that call made and to which
+    /// nothing else refers (Memory/TreeStores.cs).</summary>
+    Tree,
     /// <summary>The run-time fallback: nothing proves the store.</summary>
     Fallback,
 }
@@ -223,16 +230,23 @@ public sealed partial class ProgramSolution
 
     /// <summary>A store of a reference through an address may have written the key (TypeSets' WrittenThrough: the key
     /// itself, or a Slot or Elem key it may alias), or a raw store of a reference made every slot unknown.</summary>
-    bool KeyWrittenThrough(MemKey k)
+    bool KeyWrittenThrough(MemKey k, bool exceptCopies = false)
     {
         if (_ts is not { } st) return true;
         if (st.RawRefStore) return true;
         int id = VarId(st, new Var(VarKind.Key, null, 0, k));
-        if (st.WrittenThrough.Contains(id)) return true;
+        if (st.WrittenThrough.Contains(id) || !exceptCopies && st.CopiedInto.Contains(id)) return true;
         _writtenThroughSlots ??= st.WrittenThrough.Where(w => st.Vars[w].Key.Kind is KeyKind.Slot or KeyKind.Elem).OrderBy(w => w).ToList();
-        foreach (int w in _writtenThroughSlots) if (w != id && KeysMayAlias(st, id, w)) return true;
+        foreach (int w in _writtenThroughSlots) if (w != id && KeysMayAlias(st, id, w)) { if (Groups.Trace == "3") Console.Error.WriteLine($"groups: {k} written through as {st.Vars[w].Key}"); return true; }
+        if (!exceptCopies)
+        {
+            _copiedIntoSlots ??= st.CopiedInto.OrderBy(w => w).ToList();
+            foreach (int w in _copiedIntoSlots) if (w != id && KeysMayAlias(st, id, w)) return true;
+        }
         return false;
     }
+
+    List<int>? _copiedIntoSlots;
 
     // ------------------------------------------------------------------ the analysis
 
@@ -257,7 +271,7 @@ public sealed partial class ProgramSolution
     }
 
     /// <summary>The graph, the per-body proofs, the components and the kinds.</summary>
-    sealed class GroupBuilder
+    sealed partial class GroupBuilder
     {
         readonly ProgramSolution S;
         readonly TypeDesc[] _all;
@@ -624,7 +638,8 @@ public sealed partial class ProgramSolution
             if (_reflectionSets)
                 foreach (var h in _fieldHubs.Values) Close(h, "reflection can set fields (FieldInfo.SetValue reached)");
             foreach (var h in _fieldHubs.Values) if (S.KeyWrittenThrough(FKey(h.Field!)) || h.Struct && h.Type != null && LeafWrittenThrough(h.Type, 0)) Close(h, "a store through an address");
-            foreach (var (at, h) in _elemHubs) if (S.KeyWrittenThrough(MemKey.Elem(((ArrayType)at).ElementType))) Close(h, "a store through an address");
+            // (the element keys an Array.Copy of the call's own operands wrote are that call's: a block move site, BodyScan.Call)
+            foreach (var (at, h) in _elemHubs) if (S.KeyWrittenThrough(MemKey.Elem(((ArrayType)at).ElementType), exceptCopies: true)) Close(h, "a store through an address");
             // (the delegates' fields: lowering stores them when it creates one, into the new delegate)
             var ctorCalls = CtorCallers();
             foreach (var m in S.Methods.Items)
@@ -1183,6 +1198,13 @@ public sealed partial class ProgramSolution
                     if (o.Kind != Origin.Heap && Il2Wasm.IL.Ir.Kinds.IsStruct(t)) { G._wildStructStores++; G._wildStructTypes.Add(t); }
                     return;
                 }
+                // (Array.Copy and CopyTo with the call's own operands (TypeSets' ArrayCopyOperands, whose element keys the type sets
+                // keep apart: CopiedInto): a block move into the destination, whose site the proofs see: into a fresh array, (d))
+                if (!ProgramSolution.s_noCopySites && G.S.ArrayCopyOperands(M, cm, n) is { } cops)
+                {
+                    Add(n, Shape.Move, G.ElemHubsOf(cops.Dst.Type), cops.Dst, null, null);
+                    return;
+                }
                 // (inside Buffer.Memmove<T> itself the move is its callers': their calls are the sites)
                 if (moveRefs && !(M.GetName() == "Memmove" && M.OwningType is MetadataType { } mo && mo.GetName() == "Buffer" && mo.GetNamespace() == "System"))
                     Add(n, Shape.Move, [], null, null, null, unknown: true);
@@ -1241,6 +1263,13 @@ public sealed partial class ProgramSolution
                         if (d >= 1 && d < Inf || Groups.DownBreak) { s.Reason = StoreReason.Down; continue; }
                         // (a fresh value that holds only what was read out of the container: it goes just below it)
                         if (v != bo && atSite != null && atSite.TryGetValue((s.N, v), out var bf) && bf.Fresh && HoldsOnlyBelow(v, bo)) { s.Reason = StoreReason.FreshBelow; continue; }
+                    }
+                    // (a builder's new structure: Memory/TreeStores.cs)
+                    if (s.Shape == Shape.Direct && s.N.Op is Opc.StFld or Opc.StElem)
+                    {
+                        G._treeCalls ??= _calls;
+                        int vi = s.N.Op == Opc.StFld ? 1 : 2;
+                        if (s.N.A.Length > vi && s.N.A[vi] == v && G.TreeStore(M, B, s.N, v, vi)) { s.Reason = StoreReason.Tree; continue; }
                     }
                 }
             }

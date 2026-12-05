@@ -174,6 +174,10 @@ public sealed partial class ProgramSolution
         /// names, or the Slot or Elem key of its type when the address is not known): Groups.cs reads them, a key so written
         /// has stores no direct field or element store shows.</summary>
         public readonly HashSet<int> WrittenThrough = [];
+        /// <summary>The element keys an Array.Copy whose operands are the call's own nodes wrote (ArrayCopyOperands): the
+        /// groups see each such call as a store site of its own (a block move into its destination), so they need not
+        /// take the keys as written through an address nothing places.</summary>
+        public readonly HashSet<int> CopiedInto = [];
     }
 
     State? _ts;
@@ -640,6 +644,38 @@ public sealed partial class ProgramSolution
         _ => null,
     };
 
+    /// <summary>The reinterpretation is a view of an array as a class whose own fields hold no reference (Array as
+    /// Array+RawData, MemoryMarshal.GetArrayDataReference's way to the first element), and of the two keys one is an
+    /// array's element and the other a slot through a reference of a type no element of that array type can have. Such
+    /// a view reaches the elements only through a reinterpreted reference to the element type the code names
+    /// (Unsafe.As&lt;byte, T&gt; over T[]), so a store through a `ref TextWriter` never lands in an element of an array of
+    /// an unrelated class: no alias (before, every Slot store aliased every array's elements once the program had the
+    /// view, which closed the element hub of every array of classes in the groups: a tree of nodes in arrays was
+    /// cycle-capable). IL2WASM_NO_ARRAY_VIEW_TYPES=1: the old rule.</summary>
+    bool ArrayViewUnrelated(MemKey r, MemKey w, TypeDesc from, TypeDesc to, Il2Wasm.IL.Lower.DispatchIndex.Defs casts)
+    {
+        if (s_noArrayViewTypes) return false;
+        static bool IsArrayType(TypeDesc t) => t is ArrayType || t is MetadataType mt && mt.GetName() == "Array" && mt.GetNamespace() == "System";
+        TypeDesc view;
+        if (IsArrayType(from) && !IsArrayType(to)) view = to;
+        else if (IsArrayType(to) && !IsArrayType(from)) view = from;
+        else return false;
+        if (view is not MetadataType { IsValueType: false } vm || vm.IsInterface || vm.IsObject) return false;
+        for (TypeDesc? b = vm; b != null && !b.IsObject; b = b.BaseType)
+            foreach (var f in b.GetFields())
+                if (!f.IsStatic && Il2Wasm.IL.Ir.Kinds.Counted(f.FieldType)) return false;
+        TypeDesc? elem = null, slot = null;
+        if (r.Kind == KeyKind.Elem && w.Kind == KeyKind.Slot) { elem = (TypeDesc)r.Target!; slot = (TypeDesc)w.Target!; }
+        else if (w.Kind == KeyKind.Elem && r.Kind == KeyKind.Slot) { elem = (TypeDesc)w.Target!; slot = (TypeDesc)r.Target!; }
+        else return false;
+        if (elem.IsValueType || slot.IsValueType || elem.IsPointer || slot.IsPointer || elem.IsByRef || slot.IsByRef) return false;
+        if (elem.IsInterface || slot.IsInterface || elem.IsObject || slot.IsObject || elem.IsGenericParameter || slot.IsGenericParameter) return false;
+        if (elem is ArrayType || slot is ArrayType) return false;
+        return !casts.CanCast(elem, slot) && !casts.CanCast(slot, elem);
+    }
+
+    static readonly bool s_noArrayViewTypes = Environment.GetEnvironmentVariable("IL2WASM_NO_ARRAY_VIEW_TYPES") == "1";
+
     bool ReinterpretAliases(MemKey r, MemKey w)
     {
         var list = Reinterpretations();
@@ -648,7 +684,11 @@ public sealed partial class ProgramSolution
         var casts = _host.DispatchDefs;
         bool Rel(TypeDesc? a, TypeDesc b) => a == null || casts.CanCast(a, b) || casts.CanCast(b, a);
         foreach (var (from, to) in list)
-            if (Rel(cr, from) && Rel(cw, to) || Rel(cr, to) && Rel(cw, from)) return true;
+            if (Rel(cr, from) && Rel(cw, to) || Rel(cr, to) && Rel(cw, from))
+            {
+                if (ArrayViewUnrelated(r, w, from, to, casts)) continue;
+                if (Environment.GetEnvironmentVariable("IL2WASM_GROUPS_TRACE") == "3") Console.Error.WriteLine($"typesets: {r} ~ {w} by the reinterpretation {from} -> {to}"); return true;
+            }
         return false;
     }
 
@@ -838,10 +878,16 @@ public sealed partial class ProgramSolution
             // (the address of an [InlineArray] struct field moved on to one of its elements, which the compiler writes as
             // Unsafe.Add(ref Unsafe.As<TBuffer, TElement>(ref buffer), i): the struct's one declared field, whichever element)
             if (!s_noInlineArrays && InlineElements(inner) is { } ie) return ie;
+            // (an address only into frame variables moved on stays in them: an [InlineArray] local, the params buffer of
+            // string.Format and its kin, through <PrivateImplementationDetails>.InlineArrayElementRef. Before, unknown: a
+            // store of an object through it was a store through an unplaced `ref object`, which aliases every array's
+            // elements. IL2WASM_NO_LOCAL_ELEMENT_ARITHMETIC=1: unknown, as before)
+            if (!s_noLocalArithmetic && !inner.IsEmpty && inner.Items.ToArray().All(k => k == LocalKey || IsLocalVarKey(Keys[k]))) return inner;
         }
         return null;
     }
 
+    static readonly bool s_noLocalArithmetic = Environment.GetEnvironmentVariable("IL2WASM_NO_LOCAL_ELEMENT_ARITHMETIC") == "1";
     static readonly bool s_noElementArithmetic = Environment.GetEnvironmentVariable("IL2WASM_NO_ELEMENT_ARITHMETIC") == "1";
 
     /// <summary>Unsafe.Add, Subtract, AddByteOffset and SubtractByteOffset on a ref T (intrinsics or calls): of an address that
@@ -1043,10 +1089,29 @@ public sealed partial class ProgramSolution
         var into = s_noRawStores ? null : RawStoresOf(m);
         if (into is "frame" or "modeled") return;
         if (s_slotsTrace && addr.Type is ByRefType sb && of(value) == null) Console.Error.WriteLine($"typesets: unknown into {(into == "elements" ? "Elem" : "Slot")} {sb.ParameterType} from {m} (address {addr.Op} {addr.X})");
-        if (addr.Type is ByRefType br) { var wk = new Var(VarKind.Key, null, 0, into == "elements" ? MemKey.Elem(br.ParameterType) : MemKey.Slot(br.ParameterType)); Write(st, wk, of(value), enqueue); st.WrittenThrough.Add(VarId(st, wk)); }
+        if (addr.Type is ByRefType br) { var wk = new Var(VarKind.Key, null, 0, into == "elements" ? MemKey.Elem(br.ParameterType) : MemKey.Slot(SlotTypeOf(addr, br.ParameterType))); Write(st, wk, of(value), enqueue); st.WrittenThrough.Add(VarId(st, wk)); if (s_wtTrace) Console.Error.WriteLine($"typesets: written through {wk.Key} in {m} (address {addr.Op} {addr.X}) refslot={RefSlotApi(m)} ext={_externalParams?.Contains(m)} root={ExternalRoots?.Contains(m)} inner={(addr.A.Length > 0 ? addr.A[0].Op + " " + (AddrOf(m, addr.A[0], st, addrs) is { } ik ? string.Join(",", ik.Items.ToArray().Select(k => k == LocalKey ? "LOCAL" : Keys[k].ToString())) : "?") : "")}"); }
         // (a raw pointer: RawRefStore made every slot unknown)
     }
+    static readonly bool s_wtTrace = Environment.GetEnvironmentVariable("IL2WASM_GROUPS_TRACE") == "3";
 
+    /// <summary>The type of the location a store through an unplaced reference writes: the reference's own type, or, for
+    /// Unsafe.As&lt;TFrom, TTo&gt;(ref x) of two classes where x is a `ref TFrom`, TFrom: the location is x's, declared TFrom,
+    /// only seen as TTo (Interlocked.CompareExchange&lt;T&gt;'s body passes its `ref T` on as a `ref object`). Before, the
+    /// store was one through a `ref object`, which aliases every array's elements and every escaped slot of a class.
+    /// IL2WASM_NO_AS_SLOT_TYPES=1: the reference's own type, as before.</summary>
+    static TypeDesc SlotTypeOf(Node addr, TypeDesc own)
+    {
+        if (s_noAsSlotTypes || own.IsValueType) return own;
+        if (addr.Op == Opc.Call && addr.X is MethodDesc cm && cm.OwningType is MetadataType ut && ut.GetName() == "Unsafe" && ut.GetNamespace() == "System.Runtime.CompilerServices"
+            && cm.GetName() == "As" && cm.Instantiation.Length == 2 && addr.A.Length == 1 && addr.A[0].Type is ByRefType inner
+            && inner.ParameterType is { IsValueType: false, IsPointer: false, IsByRef: false, IsGenericParameter: false } from && !from.IsObject && from.CanCastTo(own))
+            return from;
+        return own;
+    }
+
+    static readonly bool s_noAsSlotTypes = Environment.GetEnvironmentVariable("IL2WASM_NO_AS_SLOT_TYPES") == "1";
+    /// <summary>IL2WASM_NO_COPY_SITES=1: an Array.Copy's element keys are written through an address nothing places, for the groups too (before).</summary>
+    internal static readonly bool s_noCopySites = Environment.GetEnvironmentVariable("IL2WASM_NO_COPY_SITES") == "1";
     static readonly bool s_noRawStores = Environment.GetEnvironmentVariable("IL2WASM_NO_RAW_STORES") == "1";
     readonly Dictionary<MethodDesc, string?> _rawStores = new();
 
@@ -1717,14 +1782,14 @@ public sealed partial class ProgramSolution
 
     /// <summary>CopyElements(src, si, dst, di, n, size): the elements of the source arrays' types go into the destination arrays' element
     /// keys (kept to what each admits). Unknown arrays: any element may go into any reference array.</summary>
-    void ModelCopyElements(State st, IdSet? from, IdSet? to, MethodDesc reader, Action<MethodDesc> enqueue)
+    void ModelCopyElements(State st, IdSet? from, IdSet? to, MethodDesc reader, Action<MethodDesc> enqueue, bool site = false)
     {
         var obj = _all![0].Context.GetWellKnownType(WellKnownType.Object);
         void Put(TypeDesc e, IdSet? v)
         {
             var k = new Var(VarKind.Key, null, 0, MemKey.Elem(e));
             Write(st, k, Filter(v, e), enqueue);
-            st.WrittenThrough.Add(VarId(st, k));
+            (site && !s_noCopySites ? st.CopiedInto : st.WrittenThrough).Add(VarId(st, k));
         }
         if (from is not { } src || to is not { } dst) { Put(obj, null); return; }
         foreach (int j in dst.Items)
@@ -1845,7 +1910,7 @@ public sealed partial class ProgramSolution
                 // (Array.Copy and CopyTo: the elements of the source arrays' types into the destination's, by what this call
                 // is given. Not the calls inside System.Array itself, which pass their own parameters on, the union over all
                 // callers: those the public calls model; CopyElements is raw and models nothing)
-                if (!s_noArrayModel && ArrayCopyOperands(m, cm, n) is { } ops) ModelCopyElements(st, of(ops.Src), of(ops.Dst), m, enqueue);
+                if (!s_noArrayModel && ArrayCopyOperands(m, cm, n) is { } ops) ModelCopyElements(st, of(ops.Src), of(ops.Dst), m, enqueue, site: true);
                 else if (!s_noArrayModel && ArraysApi(cm) == "copy") ModelCopyElements(st, null, null, m, enqueue);
                 var su = Summary(m);
                 if (IsIntrinsic(m, cm))
