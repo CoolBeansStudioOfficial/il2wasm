@@ -16,6 +16,6 @@ Start with **STATUS.md**: the state, the open items, how to build and check, the
 | `PREINIT.md` | Static constructor preinitialization, static-field facts and non-null returns. |
 | `SNAPSHOT.md` | Snapshot, restore and partial runs. |
 | `SELFHOST-IL.md` | How to self-host the compiler and check its output against the .NET build. |
-| `SPEED.md`, `SIZE-HELLO.md` | Speed against NativeAOT-LLVM, and the size work on hello world. Working notes with measurements. |
+| `SPEED.md`, `SIZE-HELLO.md`, `SIZE-CODE.md` | Speed against NativeAOT-LLVM, the size work on hello world, and the back end's code-size passes. Working notes with measurements. |
 | `netwasm-design.md`, `research/` | Background studies of NetWasm and of the reference-counting literature. SPEC.md links to both. |
 | `TRUST-BOUNDARY.md` | The runtime methods whose effects the memory model takes as declared, and why each contract holds. |
