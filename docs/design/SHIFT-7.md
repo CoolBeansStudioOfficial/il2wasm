@@ -3,6 +3,15 @@
 Design lead: `design-lead-7`. Branch `work/shift-7`, based on `work/web-bindings` (b67e341c) because the loader builds
 on its hosts. Thread `shift-7`. Tests 850–899. The brief is docs/PRODUCT.md.
 
+**APPROVED** by the lead (coord/shift-7/20261205-222648-lead.md), with five points, all folded in below:
+
+1. Nothing may add bytes to a module that does not need them, so export signatures go in a sidecar file, not a
+   section (2.5).
+2. The sourceMappingURL fix lands before the pieces, with a test: 6c7ada0d plus `tools/sourcemap-section-check.mjs`.
+3. `product.yml` runs on main and `workflow_dispatch` only; `release.yml` only on tags.
+4. Packages go to GitHub Releases until the owner answers on nuget.org; the switch is one workflow change.
+5. R1 is decided: shift 3's `IL2WASM_UNSHARED_MEMORY`.
+
 **Goal.** il2wasm "just works" for an ordinary .NET developer. **Acceptance:** on a fresh Windows, Linux and macOS
 machine with only the .NET SDK and Node:
 
@@ -165,7 +174,7 @@ export interface LoadOptions {
 }
 export interface ImportContext { memory: WebAssembly.Memory; exports: () => WebAssembly.Exports; }
 export interface Il2WasmApp {
-  /** Typed wrappers of the [UnmanagedCallersOnly] exports, from the il2wasm.exports section (2.5):
+  /** Typed wrappers of the [UnmanagedCallersOnly] exports, from the module's <App>.exports.json sidecar (2.5):
    *  int/uint/short/byte/char/float/double -> number, long/ulong/nint-as-i64 -> bigint, bool -> boolean,
    *  pointers -> number. A wrapper does nothing once the program has ended. */
   exports: Record<string, (...args: any[]) => any>;
@@ -264,16 +273,34 @@ wwwroot/
   `@(Watch)`, so static edits also restart.
 - **`Il2WasmTarget=node`:** `dotnet run` runs `node <pkg>/host/il2wasm.mjs <module> -- $(RunArguments)`.
 - **Build time:** a hello edit costs 14.5 s today (F8). That fits the five-minute acceptance, but it is not pleasant.
-  Shift 1's cache is the fix. Seam: a framework analysis cache shipped prebuilt inside `Il2Wasm.Framework`
-  (QUESTION 2 in 7, to design-lead-1).
+  Shift 1's cache is the fix. Agreed with design-lead-1 (coord/shift-1/20261205-222708):
+  - `Il2Wasm.Framework` ships a read-only cache at `framework/il2wasm-cache`, built by `tools/pack.mjs` in the same
+    run as the compiler it ships. The cache key is the compiler build's MVIDs, so a cache from any other build is
+    silently cold;
+  - it is warmed with `node tools/build-corelib.mjs --warm --warm-set <list>` (the IL test programs' framework set),
+    in both the single-thread and threaded configurations;
+  - the user's writable overlay is `~/.cache/il2wasm` (`XDG_CACHE_HOME`) / `%LOCALAPPDATA%\il2wasm\cache`, through
+    shift 1's `CacheStore.Open(readOnlyBases[], writableRoot)`;
+  - the key holds no absolute paths (shift 1 excludes `IL2WASM_FRAMEWORK` from it). A cache built in CI is valid on
+    every machine;
+  - piece A passes the base through whatever switch shift 1 exposes; until then, the package ships no cache.
 
 ### 2.5 Interop surface: exports with signatures, `.d.ts`, npm, WASI (piece E)
 
-- **The `il2wasm.exports` custom section** (new, in `Lower/ExportSignatures.cs`, one call from `Lower/Exports.cs`).
-  It is UTF-8 with one line per `[UnmanagedCallersOnly(EntryPoint=…)]` export:
-  `<entry>\t<return type>\t<param name>:<type>,…\t<declaring type full name>.<method>`. The types are
-  `void bool i8 u8 i16 u16 char i32 u32 i64 u64 f32 f64 ptr`; enums are their underlying type, and pointers and
-  `nint` are `ptr`. It is written always (a few bytes per export) and is part of the module's deterministic bytes.
+- **Export signatures in a sidecar file, `<App>.exports.json`**, never in the module, which gains no byte (the lead's
+  size rule). It is written beside the module through `CompileResult.GeneratedFiles` (web-bindings' list of files
+  written beside the module), by the new `Lower/ExportSignatures.cs` with one call from `Lower/Exports.cs`:
+
+  ```json
+  { "version": 1, "module": "MyApp.wasm",
+    "exports": [ { "name": "add", "returns": "i32", "params": [ { "name": "a", "type": "i32" }, { "name": "b", "type": "i32" } ],
+                   "method": "App.Add" } ] }
+  ```
+
+  The types are `void bool i8 u8 i16 u16 char i32 u32 i64 u64 f32 f64 ptr`; enums are their underlying type, and
+  pointers and `nint` are `ptr`. The file is deterministic. It is omitted when the program has no export besides
+  `main`. The loader fetches it beside the module, or through `boot.json`'s `files`. Without it, the exports are
+  untyped pass-throughs, which is never an error. Publish fingerprints it like the other files.
 - **`.d.ts`:** `host/tools/dts.mjs <module>` writes `<App>.d.ts` declaring an `Il2WasmApp` whose `exports` has each
   export typed per 2.2, with XML doc `<summary>` text when the project's documentation file exists (later). The
   targets run it for `npm` and for `browser` (the template's page script is plain JS, but VS Code reads the `.d.ts`).
@@ -342,9 +369,9 @@ grown. The repository's samples keep importing it by path, and then it uses the 
   locations); DevTools' front end does, from the same map the test reads. It also checks `debugSymbols` is
   `SourceMap`.
 - **Finer line table:** one entry per sequence point, not per line, so that `a(); b();` on one line steps twice and
-  columns are right. Today's writer is `Lower/DebugInfo.cs`, which shift 5 lists for a small JSON change. D asks
-  design-lead-5 before editing it, or adds the column data in its new file and has `BuildSourceMap` call it (one line,
-  agreed with shift 5).
+  columns are right. Today's writer is `Lower/DebugInfo.cs`. The column data goes in D's new `Lower/SourceColumns.cs`,
+  and `BuildSourceMap` gets one call to it. design-lead-5 agreed that D adds that call (shift 5's own change to the
+  file is baba772).
 - **Phase 2, C# variables:** DWARF (`.debug_info`, `.debug_line`, `.debug_abbrev`, `.debug_str`), with subprograms and
   parameters and locals placed by `DW_OP_WASM_location`, for Chromium's "C/C++ DevTools Support (DWARF)" extension. It
   goes in a new `Lower/Dwarf.cs` behind `Il2WasmDebugInfo=dwarf` (CLI `--debug-info dwarf`, added by E). Locals need
@@ -370,11 +397,14 @@ grown. The repository's samples keep importing it by path, and then it uses the 
   - then a matrix of windows-latest, ubuntu-latest and macos-latest runs `product-check.mjs` with the released .NET 11
     SDK (`actions/setup-dotnet`, `11.0.x`, no prerelease) and Node 22;
   - it triggers on pushes to main that touch `host/**`, `build/**`, `src/Il2Wasm.Sdk/**`, `src/Il2Wasm.Wasi/**`,
-    `templates/**` or `tools/product-check.mjs`, plus `workflow_dispatch`. That is 4 jobs, inside the runner budget;
+    `templates/**` or `tools/product-check.mjs`, and on `workflow_dispatch`. It never runs on `work/**` (the lead's
+    rule). That is 4 jobs, inside the runner budget;
   - macOS IL suites are not added. The product check shows the compiler runs there, and the cross-OS determinism job
     (work/linux-ci) gains macOS through the integrator, who owns ci.yml.
-- **`release.yml`:** on a `v*` tag it packs, runs the product check, and attaches the nupkgs to a GitHub Release. It
-  pushes to nuget.org when the owner provides `NUGET_API_KEY` (QUESTION 1).
+- **`release.yml`:** only on a `v*` tag. It packs, runs the product check, and attaches the nupkgs to a GitHub Release.
+  The publish step is one job, `publish`, whose target is a matrix value (`github-release` today). Switching to
+  nuget.org adds `nuget` with `dotnet nuget push --api-key ${{ secrets.NUGET_API_KEY }}`; nothing else changes
+  (QUESTION 1).
 - **User docs** in `docs/user/`:
   - `getting-started.md` (fresh machine to page, every command verified by product-check);
   - `interop.md` (exports, imports, `.imports.mjs`, web bindings, `.d.ts`);
@@ -393,12 +423,11 @@ Pieces work in parallel against these interfaces. Changing one needs the design 
 | `load()`, `boot()`, `Il2WasmApp` (`host/il2wasm.d.ts`) | B | C (boot page, dev server), A (templates), E (npm `index.mjs`), F | 2.2 |
 | `il2wasm.boot.json` v1 | C | B (`boot()` reads it) | 2.3 |
 | `publish.mjs` and `dev-server.mjs` command lines | C | A (targets `Exec`, `RunCommand`) | 2.3, 2.4 |
-| `il2wasm.exports` section v1 | E | B (typed wrappers), E (`dts.mjs`) | 2.5 |
+| `<App>.exports.json` v1 (sidecar) | E | B (typed wrappers), C (publish copies it), E (`dts.mjs`, npm) | 2.5 |
 | `--target wasi`, `--debug-info dwarf` CLI flags, `CompileOptions.Target`, `CompileOptions.DebugInfo` | E | A (targets), D (reads `DebugInfo`) | 2.5, 2.7 |
 | IL2W5xxx ids | A, C, E | F (troubleshooting) | 2.6 |
 
-Until a producer lands, consumers test against a fixture. B writes `il2wasm.exports` by hand into a test module's
-bytes. C's publish runs against today's modules with an empty export list.
+Until a producer lands, consumers test against a fixture. B writes an `exports.json` fixture by hand. C's publish runs against today's modules with an empty export list.
 
 ## 4. Pieces
 
@@ -408,17 +437,17 @@ file. "New" means the file does not exist yet.
 | # | Piece | Owns | Depends on | Tested by | Tests |
 |---|---|---|---|---|---|
 | A | **pack** (`shift-7-pack`): packages, MSBuild, templates, SDK roll-forward | new `src/Il2Wasm.Sdk/**` (`Il2Wasm.Sdk.csproj` pack project, `Version.props`), new `src/Il2Wasm.Framework/**` (pack project), new `build/Il2Wasm.props`, `build/Il2Wasm.targets`, new `templates/**` (`Il2Wasm.Templates.csproj`, three templates), new `tools/pack.mjs`, `global.json`, `src/Il2Wasm.Cli/Il2Wasm.Cli.csproj` (`RollForward`), `il2wasm.sln` (adds the new projects) | B's and C's command lines (2.3, 2.4) as stubs until they land | `tools/pack-check.mjs` (new, owned): pack, then into a clean NuGet cache: restore downloads the framework once; `dotnet build` compiles and is a no-op the second time (asserted by timestamps); `dotnet run` for node prints; the stamp mismatch gives IL2W1007; publish has no apphost/dll | 850–857 |
-| B | **loader** (`shift-7-loader`) | new `host/il2wasm.mjs`, new `host/il2wasm.d.ts`, new `host/loader/**` (its internal parts: mode selection, Node and page backends, typed export wrappers), `host/natives.mjs` (`bindNatives` keeps the module's exports in a module-level variable, so two modules on one page share it: make it per instance, keeping the old call for the test hosts) | E's section format (fixture until it lands) | new `tools/loader-check.mjs`: Node: hello, args/env, exit codes, typed exports (i32, i64→bigint, f64, bool), a package host import and a native library (tests/Packages HostImportProbe, PInvokeProbe), a threaded program; Chromium: the same, plus WebBindingPage through `boot()`, unshared without COOP/COEP and shared with, and `compileStreaming` giving `debugSymbols: SourceMap` | 858–867 |
+| B | **loader** (`shift-7-loader`) | new `host/il2wasm.mjs`, new `host/il2wasm.d.ts`, new `host/loader/**` (its internal parts: mode selection, Node and page backends, typed export wrappers), `host/natives.mjs` (`bindNatives` keeps the module's exports in a module-level variable, so two modules on one page share it: make it per instance, keeping the old call for the test hosts) | E's `exports.json` format (fixture until it lands) | new `tools/loader-check.mjs`: Node: hello, args/env, exit codes, typed exports (i32, i64→bigint, f64, bool), a package host import and a native library (tests/Packages HostImportProbe, PInvokeProbe), a threaded program; Chromium: the same, plus WebBindingPage through `boot()`, unshared without COOP/COEP and shared with, and `compileStreaming` giving `debugSymbols: SourceMap` | 858–867 |
 | C | **web** (`shift-7-web`): static publish and the dev server | new `host/tools/publish.mjs`, new `host/tools/dev-server.mjs`, new `host/tools/reload.mjs`, new `host/tools/coi-sw.js` | B's `boot()` | new `tools/web-publish-check.mjs`: publish a fixture twice, byte-identical; fingerprints and `boot.json` consistent; `.br`/`.gz` decode to the originals; served under a subpath with no headers in Chromium; headers files only with threads; dev server: module change → reload event; restart → reconnect and reload; `/_src/` serves only mapped files (a `../` request is a 404) | 868–875 |
-| D | **debug** (`shift-7-debug`) | new `tools/debug-check.mjs`, new `src/Il2Wasm/IL/Lower/SourceColumns.cs` (sequence-point columns for the map), phase 2: new `src/Il2Wasm/IL/Lower/Dwarf.cs`, new `docs/DEBUGGING.md` (internals) | the section fix (design lead, before start); the `DebugInfo.cs` hook agreed with design-lead-5 | `debug-check.mjs` in Chromium: breakpoint by C# line pauses in the right function and line; step-over reaches the next statement (two on one line: two steps); `debugSymbols` is SourceMap; phase 2: the DWARF extension's symbol server is not scriptable, so `llvm-dwarfdump --verify` passes and a CDP evaluation of `Debugger.evaluateOnCallFrame` sees parameter values through the extension's protocol, if it can be loaded headless; otherwise a manual check recorded in DEBUGGING.md | 876–883 |
-| E | **interop** (`shift-7-interop`): export signatures, `.d.ts`, npm, WASI, CLI flags | new `src/Il2Wasm/IL/Lower/ExportSignatures.cs`, `src/Il2Wasm/IL/Lower/Exports.cs` (one call), `src/Il2Wasm/IL/Il2WasmCompiler.cs` (`CompileOptions.Target`, `DebugInfo`), `src/Il2Wasm.Cli/Program.cs`, `src/Il2Wasm/IL/Lower/NativeLibraries.cs` (the WASI redirect), new `src/Il2Wasm.Wasi/**`, new `host/tools/dts.mjs`, new `host/tools/npm.mjs` | B's `load()` for `index.mjs` | IL tests f884–f889 (exports section contents for each type; a module still byte-identical between two runs); new `tools/wasi-check.mjs` (hello, args, env, files, exit code, exception trace under wasmtime vs .NET); new `tools/npm-check.mjs` (the npm folder imported from Node and from a Vite build, `tsc --noEmit` against the `.d.ts`) | 884–893 |
+| D | **debug** (`shift-7-debug`) | new `tools/debug-check.mjs`, `tools/sourcemap-section-check.mjs` (extends the design lead's check), one call in `Lower/DebugInfo.cs` (agreed with shift 5), new `src/Il2Wasm/IL/Lower/SourceColumns.cs` (sequence-point columns for the map), phase 2: new `src/Il2Wasm/IL/Lower/Dwarf.cs`, new `docs/DEBUGGING.md` (internals) | the section fix (design lead, before start); the `DebugInfo.cs` hook agreed with design-lead-5 | `debug-check.mjs` in Chromium: breakpoint by C# line pauses in the right function and line; step-over reaches the next statement (two on one line: two steps); `debugSymbols` is SourceMap; phase 2: the DWARF extension's symbol server is not scriptable, so `llvm-dwarfdump --verify` passes and a CDP evaluation of `Debugger.evaluateOnCallFrame` sees parameter values through the extension's protocol, if it can be loaded headless; otherwise a manual check recorded in DEBUGGING.md | 876–883 |
+| E | **interop** (`shift-7-interop`): export signatures, `.d.ts`, npm, WASI, CLI flags | new `src/Il2Wasm/IL/Lower/ExportSignatures.cs`, `src/Il2Wasm/IL/Lower/Exports.cs` (one call), `src/Il2Wasm/IL/Il2WasmCompiler.cs` (`CompileOptions.Target`, `DebugInfo`), `src/Il2Wasm.Cli/Program.cs`, `src/Il2Wasm/IL/Lower/NativeLibraries.cs` (the WASI redirect), new `src/Il2Wasm.Wasi/**`, new `host/tools/dts.mjs`, new `host/tools/npm.mjs` | B's `load()` for `index.mjs` | IL tests f884–f889 (`exports.json` contents for each type; none for a program with only `main`; the module's bytes unchanged by the export feature, compared with the parent commit on hello and bench); new `tools/wasi-check.mjs` (hello, args, env, files, exit code, exception trace under wasmtime vs .NET); new `tools/npm-check.mjs` (the npm folder imported from Node and from a Vite build, `tsc --noEmit` against the `.d.ts`) | 884–893 |
 | F | **ship** (`shift-7-ship`): acceptance, CI, docs | new `tools/product-check.mjs`, new `.github/workflows/product.yml`, new `.github/workflows/release.yml`, new `docs/user/**`, `README.md`, new `samples/browser-hello/**`, new `samples/npm-lib/**` | everything; it starts at once with the script against today's state (it fails, by measure) and turns green as pieces land | `product-check.mjs` in the container (Linux) and in `product.yml` on all three OSes; every docs command is run by it | 894–899 |
 
 **Order.** All six start at once:
 
 - A, B, C, E and F build against the interfaces and fixtures;
 - D starts with `debug-check.mjs` against today's map plus the section fix;
-- integration order on `work/shift-7`: E's section, then B, then C, then A, then F's check turning green, then D's
+- integration order on `work/shift-7`: E's `exports.json`, then B, then C, then A, then F's check turning green, then D's
   phase 2 when ready (it does not block READY TO MERGE).
 
 **Verification**, for every piece, in addition to its own tests:
@@ -426,7 +455,8 @@ file. "New" means the file does not exist yet.
 - default, `cycles` and `threads` IL suites, shipped and checked, compared with main in the same container (E touches
   the compiler; the others only to show nothing moved);
 - `tools/host-imports-check.mjs` and `tools/web-bindings-check.mjs`, because B and C reuse their hosts;
-- `bench-ab.mjs`/`frames-ab.mjs` only for E. Its section adds bytes; the size delta on hello is reported.
+- `bench-ab.mjs`/`frames-ab.mjs` only for E. The module's size must not move: E reports hello and bench bytes
+  before and after. The WASI target is a separate build, so its size is its own row.
 
 ## 5. Migration
 
@@ -441,17 +471,21 @@ file. "New" means the file does not exist yet.
 
 ## 6. Risks
 
-- **R1, threads and headers.** The acceptance needs a page without COOP/COEP, which needs unshared memory for
-  `--no-threads`. The hosts' half is on web-bindings. The compiler's half is shift 3's (lead DECISION: `MemoryShared =
-  false` from `Lower/Threads.cs`). Until it lands, a published page needs headers and fails on GitHub Pages:
-  product-check step 7 stays red, by measure, not skipped.
+- **R1, threads and headers (decided).** The acceptance needs a page without COOP/COEP, which needs unshared memory
+  for `--no-threads`. The hosts' half is on web-bindings. The compiler's half is shift 3's `IL2WASM_UNSHARED_MEMORY`.
+  Its default flips when web-bindings and shift 3's counts piece are both on main. Until then a published page needs
+  headers and fails on GitHub Pages. Product-check step 7 stays red, by measure, not skipped, and its output names the
+  cause: "module memory is shared: waiting for IL2WASM_UNSHARED_MEMORY's default (shift 3)". Piece A's targets may set
+  `IL2WASM_UNSHARED_MEMORY=1` for the compile when `Il2WasmThreads=false`, so a user gets unshared memory as soon as
+  shift 3's switch is on main, before the default flips.
 - **R2, build time.** 14.5 s per hello edit is within the bar but not pleasant. A larger app (web bindings) is slower.
-  Shift 1's cache fixes it. Its prebuilt framework cache could ship in `Il2Wasm.Framework` (QUESTION 2).
+  Shift 1's cache fixes it, shipped prebuilt in `Il2Wasm.Framework` (agreed, 2.4).
 - **R3, loader versus hosts drift.** Two code paths exist until the follow-up. B therefore imports the hosts' helpers
   (`natives.mjs`, `il2wasm-web.mjs`, `engine.mjs`) instead of copying them, and the loader check runs the same probes
   as the hosts.
 - **R4, package size.** The framework is 27 MB raw. A nupkg compresses it (measured by A). nuget.org's limit is 250
-  MB. If it grows with shift 1's cache, the cache becomes a third package.
+  MB. If shift 1's shipped cache pushes it past about 100 MB, the cache becomes a third package,
+  `Il2Wasm.Framework.Cache`, restored the same way.
 - **R5, .NET 10 SDK users.** The compiler targets net11.0. Users on the .NET 10 LTS SDK cannot use it. They get a
   clear NETSDK error. Multi-targeting the compiler is the owner's call later.
 - **R6, WASI import binding.** If the engine imports are raw wasm imports made in the lowering, not P/Invokes, the
@@ -467,10 +501,8 @@ file. "New" means the file does not exist yet.
 ## 7. Questions out
 
 1. **lead/owner:** publish to nuget.org under the IDs `Il2Wasm`, `Il2Wasm.Framework` and `Il2Wasm.Templates` (reserve
-   the `Il2Wasm` prefix), with a `NUGET_API_KEY` repository secret? Until then, GitHub Releases.
-2. **design-lead-1:** can shift 1's framework-side cache be produced once at pack time and shipped read-only in
-   `Il2Wasm.Framework`, with a user-writable overlay for the program's part? Where should a user's cache live by
-   default (`~/.cache/il2wasm` / `%LOCALAPPDATA%\il2wasm`)?
-3. **design-lead-5:** `Lower/DebugInfo.cs` is listed in your piece 0. Piece D needs one call in `BuildSourceMap` to
-   take sequence-point columns from a new `Lower/SourceColumns.cs`. OK to add after your change lands, or do you
-   prefer to take it?
+   the `Il2Wasm` prefix), with a `NUGET_API_KEY` repository secret? Open: it is with the owner. Until then, GitHub
+   Releases.
+2. **design-lead-1:** a cache shipped read-only. Answered yes, with conditions (2.4).
+3. **design-lead-5:** one call in `Lower/DebugInfo.cs`. Answered: piece D adds the call itself. Shift 5's change is
+   done (work/shift-5 baba772); D rebases on it when it lands.
