@@ -140,6 +140,8 @@ public sealed partial class IlCompiler
         // (what the round before asked for: a round never asks for less, so the thunks the last round makes are the ones the
         // rounds before seeded, and none is imported late)
         if (_carriedQueries != null) foreach (var q in _carriedQueries) Add(q);
+        // (an attribute's argument naming a type, for an annotated parameter, field or property: Assemblies.AnnotatedAttributeArguments)
+        foreach (var (t, mask) in _attributeArgumentTypes.ToList()) FlowSolver.DamQueries(t, mask, Add);
         foreach (var t in _types.ToList())
             if (t is MetadataType { HasInstantiation: true, IsGenericDefinition: false } gt && !gt.ContainsSignatureVariables(treatGenericParameterLikeSignatureVariable: true) && gt.GetTypeDefinition() is EcmaType et)
                 Annotated(et.Module, et.MetadataReader.GetTypeDefinition(et.Handle).GetGenericParameters(), gt.Instantiation, Add);
