@@ -623,9 +623,23 @@ namespace System.Runtime.InteropServices
                 switch (kind)
                 {
                     case KString:
-                        if (native == NativeFixedSysString)
+                        if (native == NativeFixedSysString && charset == CharsetAnsi)
                         {
-                            int cs = charset == CharsetAnsi ? 1 : 2;
+                            // (an ANSI fixed string as CoreCLR on Unix writes it, CSTRMarshaler.ConvertFixedToNative: at most
+                            // count - 1 characters in UTF-8, ArgumentException when their bytes do not fit, then a terminator,
+                            // the last byte when they fill the buffer)
+                            string? s = StringAt(ms);
+                            if (s == null) { if (count > 0) Put(nd, 1, 0); break; }
+                            int numChars = s.Length;
+                            if (numChars >= count) numChars = count - 1;
+                            int written;
+                            fixed (char* pc = s) written = System.Text.Encoding.UTF8.GetBytes(pc, numChars, (byte*)nd, count);
+                            if (written == count) written--;
+                            Put(nd + written, 1, 0);
+                        }
+                        else if (native == NativeFixedSysString)
+                        {
+                            int cs = 2;
                             string? s = StringAt(ms);
                             for (int k = 0; k < count; k++)
                             {
@@ -661,6 +675,14 @@ namespace System.Runtime.InteropServices
                     case KBase:
                         ToNativeFields(ms, Record(tid), nd);
                         break;
+                    case KChar when Member(kind, tid, native, msize, 0, 0, 0, -1, charset).Size == 1:
+                    {
+                        // (a one-byte char as CoreCLR on Unix writes it, AnsiCharMarshaler: the first byte of its UTF-8 (a lone
+                        // surrogate's is the replacement character's))
+                        int c = Il2Wasm.Runtime.Mem.LoadU16(ms);
+                        Put(nd, 1, c < 0x80 ? c : c < 0x800 ? 0xC0 | c >> 6 : c is >= 0xD800 and <= 0xDFFF ? 0xEF : 0xE0 | c >> 12);
+                        break;
+                    }
                     case KStruct:
                         try { CheckFields(Record(tid), tid, true); }
                         catch (TypeLoadException e) { t_keepWritten = e; throw; }
@@ -720,9 +742,15 @@ namespace System.Runtime.InteropServices
                     case KString:
                     {
                         string s;
-                        if (native == NativeFixedSysString)
+                        if (native == NativeFixedSysString && charset == CharsetAnsi)
                         {
-                            int cs = charset == CharsetAnsi ? 1 : 2;
+                            // (CSTRMarshaler.ConvertFixedToManaged on Unix: the bytes up to a terminator, as UTF-8)
+                            int len = new ReadOnlySpan<byte>((byte*)ns, count).IndexOf((byte)0);
+                            s = new string((sbyte*)ns, 0, len >= 0 ? len : count);
+                        }
+                        else if (native == NativeFixedSysString)
+                        {
+                            int cs = 2;
                             var chars = new char[count];
                             int len = 0;
                             while (len < count && Get(ns + len * cs, cs) != 0) { chars[len] = (char)Get(ns + len * cs, cs); len++; }
