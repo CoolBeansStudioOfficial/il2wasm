@@ -1,6 +1,7 @@
 # The NetWasm suite (tools/netwasm-suite.mjs) on GitHub's runners: the cases built and run under .NET (win-x86, with
 # win-x64 and linux-x64 as further answers) and compiled by this commit's il2wasm, split over 16 Windows runners.
 # Run it from the Actions tab or: gh workflow run netwasm.yml --ref <branch> -f filter=<regex> -f modes=shipped
+# A filtered run uses 2 runners, a full run 16 (GitHub Free runs ~20 jobs at once for everyone).
 # The cases are NetWasm's Community-licensed tests, fetched into the runner's temp directory, never into the repository.
 name: netwasm
 on:
@@ -49,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        shard: ${{ fromJSON(inputs.filter != '' && '[0, 1]' || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -57,13 +58,13 @@ jobs:
         with:
           name: linux-oracle
           path: ${{ runner.temp }}/linux-oracle
-      - name: cases of shard ${{ matrix.shard }}/16
+      - name: cases of shard ${{ matrix.shard }}/${{ strategy.job-total }}
         shell: bash
         env:
           FILTER: ${{ inputs.filter }}
           DOTNET_GCHeapHardLimit: '0x180000000'
         run: |
-          C="--cache $RUNNER_TEMP/nw --par 2 --shard ${{ matrix.shard }}/16"
+          C="--cache $RUNNER_TEMP/nw --par 2 --shard ${{ matrix.shard }}/${{ strategy.job-total }}"
           F=(); [ -n "$FILTER" ] && F=(--filter "$FILTER")
           CLI="$(pwd -W)/src/Il2Wasm.Cli/bin/Release/net11.0/il2wasm.dll"; FW="$(pwd -W)/artifacts/framework"
           node tools/netwasm-suite.mjs fetch $C
