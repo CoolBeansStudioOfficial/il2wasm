@@ -121,7 +121,8 @@ public sealed partial class IlCompiler
                 else if (Kinds.Of(fd.FieldType) == VK.Struct && Kinds.Counted(fd.FieldType)) { e.Get(p); e.I32(IlContext.FieldOffset(fd)); e.Op(WOp.I32Add); e.Call(Rt.ReleaseStruct(fd.FieldType)); }
             }
         int size = IlContext.InstanceSize((DefType)x), s = (size + 3) & ~3;
-        if (s <= 128 && !Ir.Constants.Generations && _freeSmallOld != null && _hotAt != null)
+        // (a build that counts objects, the tests' leak check, frees through Rt.FreeObject's counted wrapper, as rt.destroy does)
+        if (s <= 128 && !Ir.Constants.Generations && !CountObjects && _freeSmallOld != null && _hotAt != null)
         {
             // Rt.FreeObject's usual case: the block kept aside for the next allocation of its size, the one that was
             // there back onto its page (its count word is 0 already)
