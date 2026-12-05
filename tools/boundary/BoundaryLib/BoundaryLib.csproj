@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The boundary micro-benchmark's host imports (tools/boundary.mjs): [WasmImportLinkage] P/Invokes into the import
+       module "boundary", the JavaScript that implements them (boundary.imports.mjs, beside the assembly), and the
+       export the host calls. The same sources build NativeAOT-LLVM's side (tools/boundary/naot). -->
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="boundary.imports.mjs" CopyToOutputDirectory="PreserveNewest" Pack="true" PackagePath="lib/$(TargetFramework)" />
+  </ItemGroup>
+</Project>

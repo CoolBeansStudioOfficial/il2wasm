@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- il2wasm's side of the boundary micro-benchmark (tools/boundary.mjs). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Bench.cs" />
+    <ProjectReference Include="../BoundaryLib/BoundaryLib.csproj" />
+  </ItemGroup>
+</Project>
