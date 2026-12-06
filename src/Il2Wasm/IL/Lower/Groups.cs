@@ -133,7 +133,9 @@ public sealed partial class IlCompiler
             case "Rt.ArenaFinalizeObject": e.Call(LateFn(ref _finDisp, "rt.arena_finalize", s_i_v)); return true;
             case "Rt.ArenaFreeObject": e.Call(LateFn(ref _freeDisp, "rt.arena_free", s_i_v)); return true;
             case "Rt.ArenaVisitObject": e.Call(LateFn(ref _visitDisp, "rt.arena_visit", s_i_v)); return true;
-            case "Rt.ArenaIsSlot": e.Call(LateFn(ref _isSlotDisp, "rt.arena_is_slot", s_ii_i)); return true;
+            case "Rt.ArenaIsSlot":
+                if (s_noSlotTable) { e.Call(LateFn(ref _isSlotDisp, "rt.arena_is_slot", s_ii_i)); return true; }
+                EmitIsSlotInline(e); return true;
             case "Rt.MoveRefs":
                 if (!Groups.AnyArray && !s_moveRefsAlways) return false;
                 e.Call(ArenaRt("ArenaMove")); return true;
@@ -215,9 +217,13 @@ public sealed partial class IlCompiler
             var v = Module.AddFunction("arena.visit " + name, s_i_v);
             EmitArenaVisit(new Emitter(v), x, g);
             visit[x] = v;
-            var s = Module.AddFunction("arena.is_slot " + name, s_ii_i);
-            EmitArenaIsSlot(new Emitter(s), x, g);
-            isSlot[x] = s;
+            // (only for the dispatch: the slot table answers without them, piece 4b)
+            if (_isSlotDisp != null)
+            {
+                var s = Module.AddFunction("arena.is_slot " + name, s_ii_i);
+                EmitArenaIsSlot(new Emitter(s), x, g);
+                isSlot[x] = s;
+            }
         }
         void Dispatch(WasmFunction? fn, Dictionary<TypeDesc, WasmFunction> per, bool withOffset = false)
         {
@@ -225,6 +231,23 @@ public sealed partial class IlCompiler
             var e = new Emitter(fn);
             int tid = e.AddLocal(ValType.I32);
             e.Get(0); e.Load(WOp.I32Load, 4); e.Set(tid);
+            // (piece 4b: a br_table on the type id, as rt.destroy's; the chain of comparisons below walked every
+            // cycle-capable type in turn, hundreds in the self-compile. IL2WASM_NO_ARENA_SWITCH=1: the chain)
+            if (!s_noArenaSwitch && per.Count > 0)
+            {
+                var cases = per.Select(kv => (Id: final(kv.Key), Fn: kv.Value)).ToList();
+                var dflt = e.Block();
+                var labels = new Label[cases.Count];
+                for (int k = cases.Count - 1; k >= 0; k--) labels[k] = e.Block();
+                var targets = new Label[Math.Min(idCount, cases.Max(c => c.Id) + 1)];
+                for (int k = 0; k < targets.Length; k++) targets[k] = dflt;
+                for (int k = 0; k < cases.Count; k++) targets[cases[k].Id] = labels[k];
+                e.Get(tid); e.BrTable(targets, dflt);
+                foreach (var (_, f) in cases) { e.End(); e.Get(0); if (withOffset) e.Get(1); e.Call(f); e.Op(WOp.Return); }
+                e.End();
+                if (withOffset) e.I32(0);
+                return;
+            }
             foreach (var (x, f) in per)
             {
                 e.Get(tid); e.I32(final(x)); e.Op(WOp.I32Eq);
@@ -237,6 +260,7 @@ public sealed partial class IlCompiler
         Dispatch(_visitDisp, visit);
         Dispatch(_finDisp, fin);
         Dispatch(_isSlotDisp, isSlot, withOffset: true);
+        if (_slotTable != null) FillSlotTable(_slotTable, idCount, final, cycle, g);
         IdTable(_sccOfFn, idCount, final, cycle, x => g.SccOf(x));
         if (_localTypeFn != null) { var localOf = LocalGroupComponents(g, cycle); IdTable(_localTypeFn, idCount, final, cycle, x => localOf.Contains(g.SccOf(x)) ? 1 : 0); }
         IdTable(_finTypeFn, idCount, final, cycle, x => fin.ContainsKey(x) ? 1 : 0);
@@ -605,6 +629,122 @@ public sealed partial class IlCompiler
         var offs = InsideOffsets(x, g).ToList();
         if (offs.Count == 0) { e.I32(0); return; }
         for (int k = 0; k < offs.Count; k++) { e.Get(1); e.I32(offs[k]); e.Op(WOp.I32Eq); if (k > 0) e.Op(WOp.I32Or); }
+    }
+
+    /// <summary>IL2WASM_NO_ARENA_SWITCH=1: the arena dispatchers (clear, free, visit, finalize, is_slot) compare the
+    /// type id with each cycle-capable type in turn, as before piece 4b.</summary>
+    static readonly bool s_noArenaSwitch = Environment.GetEnvironmentVariable("IL2WASM_NO_ARENA_SWITCH") == "1";
+    /// <summary>IL2WASM_NO_SLOT_TABLE=1: Rt.ArenaIsSlot is a call to rt.arena_is_slot, a dispatch to each type's own
+    /// function, as before piece 4b.</summary>
+    static readonly bool s_noSlotTable = Environment.GetEnvironmentVariable("IL2WASM_NO_SLOT_TABLE") == "1";
+    Blob? _slotTable;
+    readonly object _slotTableLock = new();
+
+    /// <summary>Rt.ArenaIsSlot(obj, offset) written out where it is called (piece 4b, step 2): the answer of
+    /// EmitArenaIsSlot for obj's type, read from the slot table (FillSlotTable) by obj's type id, with no call and no
+    /// dispatch. The table: word 0 the number of type ids; word 1 + id the byte offset of the id's descriptor (0: no
+    /// Inside slot, the answer is 0). A descriptor's first word h:
+    /// - h &gt; 0, a class (or a box): h words of bits follow, bit w set when offset 4 w is an Inside slot: 1;
+    /// - h == -1, an array of references: then its data offset; any offset at or past it: 2;
+    /// - h &lt; -1, an array of structs: then its data offset, the element size and -1 - h words of bits over the
+    ///   offsets within an element of its references: 2 for one of them at or past the data offset.</summary>
+    void EmitIsSlotInline(Emitter e)
+    {
+        Blob t;
+        lock (_slotTableLock) t = _slotTable ??= DataBlob([], 4);
+        int off = e.AddLocal(ValType.I32), p = e.AddLocal(ValType.I32), h = e.AddLocal(ValType.I32), w = e.AddLocal(ValType.I32);
+        e.Set(off);
+        // (p: the descriptor's address, or 0)
+        e.Load(WOp.I32Load, 4); e.Set(p);
+        e.Get(p); e.I32Addr(t); e.Load(WOp.I32Load); e.Op(WOp.I32LtU);
+        e.If(ValType.I32);
+        e.Get(p); e.I32(2); e.Op(WOp.I32Shl); e.I32Addr(t); e.Op(WOp.I32Add); e.Load(WOp.I32Load, 4);
+        e.Else(); e.I32(0); e.End();
+        e.Set(p);
+        e.Get(p);
+        e.If(ValType.I32);
+        {
+            e.Get(p); e.I32Addr(t); e.Op(WOp.I32Add); e.Tee(p); e.Load(WOp.I32Load); e.Tee(h); e.I32(0); e.Op(WOp.I32GtS);
+            e.If(ValType.I32);
+            {
+                // (a class: an aligned offset whose bit is set)
+                e.Get(off); e.I32(2); e.Op(WOp.I32ShrU); e.Tee(w); e.Get(h); e.I32(5); e.Op(WOp.I32Shl); e.Op(WOp.I32LtU);
+                e.Get(off); e.I32(3); e.Op(WOp.I32And); e.Op(WOp.I32Eqz); e.Op(WOp.I32And);
+                e.If(ValType.I32);
+                e.Get(p); e.Get(w); e.I32(5); e.Op(WOp.I32ShrU); e.I32(2); e.Op(WOp.I32Shl); e.Op(WOp.I32Add); e.Load(WOp.I32Load, 4);
+                e.Get(w); e.Op(WOp.I32ShrU); e.I32(1); e.Op(WOp.I32And);
+                e.Else(); e.I32(0); e.End();
+            }
+            e.Else();
+            {
+                // (an array: an offset at or past the data)
+                e.Get(off); e.Get(p); e.Load(WOp.I32Load, 4); e.Op(WOp.I32GeU);
+                e.If(ValType.I32);
+                {
+                    e.Get(h); e.I32(-1); e.Op(WOp.I32Eq);
+                    e.If(ValType.I32);
+                    e.I32(2);
+                    e.Else();
+                    // (of structs: the offset within its element one of the struct's references)
+                    e.Get(off); e.Get(p); e.Load(WOp.I32Load, 4); e.Op(WOp.I32Sub); e.Get(p); e.Load(WOp.I32Load, 8); e.Op(WOp.I32RemU); e.Set(off);
+                    e.Get(off); e.I32(2); e.Op(WOp.I32ShrU); e.Tee(w); e.I32(-1); e.Get(h); e.Op(WOp.I32Sub); e.I32(5); e.Op(WOp.I32Shl); e.Op(WOp.I32LtU);
+                    e.Get(off); e.I32(3); e.Op(WOp.I32And); e.Op(WOp.I32Eqz); e.Op(WOp.I32And);
+                    e.If(ValType.I32);
+                    e.Get(p); e.Get(w); e.I32(5); e.Op(WOp.I32ShrU); e.I32(2); e.Op(WOp.I32Shl); e.Op(WOp.I32Add); e.Load(WOp.I32Load, 12);
+                    e.Get(w); e.Op(WOp.I32ShrU); e.I32(1); e.Op(WOp.I32And); e.I32(1); e.Op(WOp.I32Shl);
+                    e.Else(); e.I32(0); e.End();
+                    e.End();
+                }
+                e.Else(); e.I32(0); e.End();
+            }
+            e.End();
+        }
+        e.Else(); e.I32(0); e.End();
+    }
+
+    /// <summary>The slot table EmitIsSlotInline reads (its layout there), from the answers EmitArenaIsSlot gives.</summary>
+    void FillSlotTable(Blob t, int idCount, Func<TypeDesc, int> final, List<TypeDesc> cycle, IGroupFacts g)
+    {
+        var words = new List<int> { idCount };
+        for (int k = 0; k < idCount; k++) words.Add(0);
+        static int[] Bits(IEnumerable<int> offsets)
+        {
+            var offs = offsets.ToList();
+            var bits = new int[offs.Count == 0 ? 0 : (offs.Max() >> 2) / 32 + 1];
+            foreach (var o in offs) bits[(o >> 2) >> 5] |= 1 << ((o >> 2) & 31);
+            return bits;
+        }
+        foreach (var x in cycle)
+        {
+            int start = words.Count * 4;
+            if (x is ArrayType at)
+            {
+                if (!g.IsInsideElements(x)) continue;
+                if (Kinds.Of(at.ElementType) == VK.Ref) words.AddRange([-1, ArrayDataOffset(at)]);
+                else
+                {
+                    var leaves = ReferenceLeaves(at.ElementType).Select(l => l.Off).ToList();
+                    // (no reference in the element: no offset is one, EmitArenaIsSlot's answer 0)
+                    if (leaves.Count == 0 || leaves.Any(o => (o & 3) != 0)) { if (leaves.Count == 0) continue; throw new InvalidOperationException("slot table: an unaligned reference in " + at); }
+                    var bits = Bits(leaves);
+                    words.AddRange([-1 - bits.Length, ArrayDataOffset(at), ((DefType)at.ElementType).InstanceFieldSize.AsInt]);
+                    words.AddRange(bits);
+                }
+            }
+            else
+            {
+                var offs = InsideOffsets(x, g).ToList();
+                if (offs.Count == 0) continue;
+                if (offs.Any(o => (o & 3) != 0 || o < 0)) throw new InvalidOperationException("slot table: an unaligned slot in " + x);
+                var bits = Bits(offs);
+                words.Add(bits.Length);
+                words.AddRange(bits);
+            }
+            words[1 + final(x)] = start;
+        }
+        var bytes = new byte[words.Count * 4];
+        for (int k = 0; k < words.Count; k++) BitConverter.GetBytes(words[k]).CopyTo(bytes, k * 4);
+        t.Bytes = bytes;
     }
 
     /// <summary>rt.retain and rt.release with the member counts (RuntimeGen.EmitArenaSupport, without the fused drop):
