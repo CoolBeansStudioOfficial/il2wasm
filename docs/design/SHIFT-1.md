@@ -389,6 +389,38 @@ starts at once (executor + thread-safety audit, a list of asks to shift 6). 3 an
 6's core (the one lowering) and shift 2's solution interface exist; until then 3 prototypes the codec round trip
 in-compile ("lower, write, read back, compare").
 
+### 6.1 Piece 3's brief (written 06 Dec from `docs/design/shift-1-parallel/lowering-inventory.md`)
+
+A lowered entry (Q3) is keyed by the method's import entry and the configuration key. It holds:
+- **the body**, through `LoweredCodec` (piece 1, round trip already tested in 500–509);
+- **the request log**, every `ISymbols` request and `Note` in order, which is the inventory's classes A and B:
+  62 symbol makers and 10 notes;
+- **the recorded reads with their answers**: class C and C*, plus the plan's answers for this method.
+
+A warm hit checks the reads, replays the log into the compile's `ISymbols` and decodes the body against the answers.
+Under verify it lowers again and compares the bytes.
+
+What lowering reads (C/C*), and how each read becomes a recorded read:
+| Read | Today | In Q3 |
+|---|---|---|
+| `Solution` (plan, released, signatures) | shift 2's surface | answers through shift 2's frozen solution interface (depends on it) |
+| `Groups`, `LinksLeaves`, `Parts`, `PinsStatic*` | lazy memos over the solution | a recorded read per question asked (the memo stays and only the answer is recorded) |
+| `SharesSlot`, `SharesType` (ThreadEscape) | memos; **HoldsSet grows TypeSets' ids** | shift 5's TypeSets freeze before lowering (agreed); then a pure recorded read |
+| `CoreMethod` | **`Facts.MarkIndirect` writes ProgramFacts** | becomes a `Note` (a side effect the hit replays), or shift 6 makes it pure after the fixed point; asked in shift-6 |
+| `Facts.Substitutions` | lazy XML load | thread-safe load (shift 6 ask 6); the answer is recorded |
+| `CanonActive` / Known | computed once | frozen before lowering (3.4) and part of the configuration answer |
+| `CheckLiveOn`, `Context`, `ExceptionTag`, `Rt`, `StackPointer`, `TokenAddress` | fixed per compile | covered by the configuration key, or the same for every method |
+| `LoweringPos` | **one shared field lowering writes** | per lowering, in the lowering's own state (5b) |
+| `TryIntrinsic`'s flags (`_assembliesWanted`, `_resourcesWanted`, `_fieldPlansWanted`, ...) | set during lowering | each one a `Note` |
+| `IlLiteral` (intern table) | records text | a `Note` (4.2) |
+
+Done means:
+- verify mode is clean on every suite;
+- warm and cold are byte-identical to off;
+- an unrouted side effect is found by the verify check "the compile's state after a hit equals its state after
+  lowering". That check compares the A/B tables' contents and orders after every method, under
+  `IL2WASM_CACHE=verify`.
+
 ## 7. Targets
 
 Measured with `tools/compile-bench.mjs` in the same container as §1, against main; shift 6's engine is the baseline
