@@ -15,7 +15,8 @@ namespace Internal.IL
     {
         public override MethodDebugInformation GetDebugInfo()
         {
-            return new EcmaMethodDebugInformation(_method);
+            var info = new EcmaMethodDebugInformation(_method);
+            return _offsetMap != null ? new MovedDebugInformation(info, _offsetMap) : info;
         }
     }
 
