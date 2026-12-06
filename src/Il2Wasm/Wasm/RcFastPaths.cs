@@ -113,8 +113,10 @@ static class RcFastPaths
                     A(Op.End);
                 }
                 else if (isRelease && s_immortal) { A(Op.LocalGet, c); A(Op.I32Const, -1); A(Op.I32Ne); A(Op.If); A(Op.LocalGet, p); o.Add(ins); A(Op.End); }
-                // (a retain of an immortal object: nothing to do, as rt.retain does; DECISION design-lead-3: -1 stays immortal)
-                else if (isRetain && s_immortal) { A(Op.LocalGet, c); A(Op.I32Const, -1); A(Op.I32Ne); A(Op.If); A(Op.LocalGet, p); o.Add(ins); A(Op.Drop); A(Op.End); }
+                // (a retain of an immortal object: nothing to do, as rt.retain does; DECISION design-lead-3: -1 stays immortal.
+                // Threaded builds only: without threads the extra test costs more than the call it skips (bench word_count
+                // 3.20 -> 3.49 ms, best of 30, coord integration 05:5x), so that build keeps main's code)
+                else if (isRetain && s_immortal && threads) { A(Op.LocalGet, c); A(Op.I32Const, -1); A(Op.I32Ne); A(Op.If); A(Op.LocalGet, p); o.Add(ins); A(Op.Drop); A(Op.End); }
                 else { A(Op.LocalGet, p); o.Add(ins); if (isRetain) A(Op.Drop); }
                 A(Op.End);
                 A(Op.End);
