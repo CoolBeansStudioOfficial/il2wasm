@@ -33,10 +33,12 @@ static class P
     [MethodImpl(MethodImplOptions.NoInlining)]
     static void LinkFar(ref object slot, object v) => slot = v;
 
-    static void Round(int i)
+    static void Round(int i) => Wire(new Item { N = "x" + i }, new Item { N = "y" + i });
+
+    // (not inlined: the roots of the stores below are parameters whose static type is the abstract base)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Wire(Base x, Base y)
     {
-        Base x = new Item { N = "x" + i };
-        Base y = new Item { N = "y" + i };
         ref Base s = ref x.Next;
         s = y;
         Link(ref y.Next, x);

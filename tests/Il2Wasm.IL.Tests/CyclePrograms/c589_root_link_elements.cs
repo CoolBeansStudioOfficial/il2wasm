@@ -62,8 +62,10 @@ static class P
         }
         catch (ArrayTypeMismatchException) { Console.WriteLine("mismatch"); }
         var d = (Derived[])arr;
-        ref Node f = ref ((Node[])d)[0];
-        Console.WriteLine(f == null);
+        ref Derived f = ref d[0];
+        f = new Derived { Name = "y" };
+        Console.WriteLine(d[0].Name);
+        f = null;
         return 0;
     }
 }

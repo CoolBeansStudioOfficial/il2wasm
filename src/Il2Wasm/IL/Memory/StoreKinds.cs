@@ -91,6 +91,8 @@ public static class StoreKinds
     /// <summary>IL2WASM_VERIFY_ROOT_LINKS=1, or the checked build: a direct slot no member has stays LinkAt, and its store
     /// asserts first that the run time finds no member for it (Rt.VerifyRootPlain): the compiler's answer and
     /// Rt.SlotOwner's agree. A check, never shipped.</summary>
+    /// <summary>IL2WASM_ROOT_LINKS_TRACE=1: each direct slot's answer, on stderr.</summary>
+    public static readonly bool TraceRootLinks = Environment.GetEnvironmentVariable("IL2WASM_ROOT_LINKS_TRACE") == "1";
     public static bool VerifyRootLinks => s_verifyRootLinks || Constants.CheckedBuild;
     static readonly bool s_verifyRootLinks = Environment.GetEnvironmentVariable("IL2WASM_VERIFY_ROOT_LINKS") == "1";
 
