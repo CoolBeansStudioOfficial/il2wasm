@@ -16,6 +16,11 @@ namespace Il2Wasm.IL.Ir;
 /// last written, which no SSA value names. Every other variable keeps its try-entry value in the handlers.</summary>
 public sealed partial class Importer
 {
+    /// <summary>An LdStr's I when its text is an IL literal (ldstr, or string.Empty): string.Intern's pool holds it
+    /// (Lower/InternTable.cs). An LdStr the importer folds (a Type's name, a resource string, string.Format) has 0: .NET makes
+    /// those strings at run time, outside the pool.</summary>
+    public const long LdStrLiteral = 1;
+
     static readonly bool s_noFormatLowering = Environment.GetEnvironmentVariable("IL2WASM_NO_FORMAT_LOWERING") == "1";
     static readonly bool s_noEmptyFinally = Environment.GetEnvironmentVariable("IL2WASM_NO_EMPTY_FINALLY") == "1";
 
@@ -817,7 +822,7 @@ public sealed partial class Importer
                 case ILOpcode.ldc_i8: Push(Const(VK.I64, (long)rd.ReadILUInt64())); return true;
                 case ILOpcode.ldc_r4: Push(ConstF(VK.F32, rd.ReadILFloat())); return true;
                 case ILOpcode.ldc_r8: Push(ConstF(VK.F64, rd.ReadILDouble())); return true;
-                case ILOpcode.ldstr: Push(Add(Opc.LdStr, VK.Ref, StackType.ObjRef, Ctx.GetWellKnownType(WellKnownType.String)).WithX(I._il.GetObject(rd.ReadILToken()))); return true;
+                case ILOpcode.ldstr: Push(Add(Opc.LdStr, VK.Ref, StackType.ObjRef, Ctx.GetWellKnownType(WellKnownType.String)).WithX(I._il.GetObject(rd.ReadILToken())).WithI(LdStrLiteral)); return true;
                 case ILOpcode.dup: { var v = Pop(); Push(v); Push(v); return true; }
                 case ILOpcode.pop: Pop(); return true;
 
@@ -1064,7 +1069,7 @@ public sealed partial class Importer
                     // string.Empty: [Intrinsic], never initialized by its type (the runtime's empty string, as the JIT
                     // and NativeAOT treat it): the literal ""
                     rd.ReadILToken();
-                    Push(Add(Opc.LdStr, VK.Ref, StackType.ObjRef, Ctx.GetWellKnownType(WellKnownType.String)).WithX(""));
+                    Push(Add(Opc.LdStr, VK.Ref, StackType.ObjRef, Ctx.GetWellKnownType(WellKnownType.String)).WithX("").WithI(LdStrLiteral));
                     return true;
                 case ILOpcode.ldsfld: { int ftok = rd.ReadILToken(); var f = (FieldDesc)I._il.GetObject(ftok); _rdPending = I.RdIndexOf(ftok); Push(AddOfType(Opc.LdSFld, f.FieldType).WithX(f)); return true; }
                 case ILOpcode.stsfld: { int ftok = rd.ReadILToken(); var f = (FieldDesc)I._il.GetObject(ftok); _rdPending = I.RdIndexOf(ftok); Add(Opc.StSFld, VK.Void, StackType.None, null, Coerce(Pop(), f.FieldType)).WithX(f); return true; }

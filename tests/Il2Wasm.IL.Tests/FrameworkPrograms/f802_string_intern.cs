@@ -1,11 +1,16 @@
 // string.Intern and string.IsInterned as .NET's pool (Boundary/InternPool.cs): text equal to a literal's interns to the
 // literal object itself; other text joins the pool on its first Intern and is that object afterwards; IsInterned of text
-// nobody interned and no literal has is null.
+// nobody interned and no literal has is null. A literal only a static initializer loads is pooled too (the preinitialized
+// statics); a string the compiler folds (a type's name) is not a literal, so it is not.
 using System;
 using System.Text;
 
+sealed class NamedOnlyByItsType { }
+
 static class Program
 {
+    static readonly string s_pre = "intern-only-in-a-static-initializer";
+
     static string Make(params string[] parts) => string.Concat(parts);
 
     static void Main()
@@ -25,6 +30,10 @@ static class Program
         Console.WriteLine("IsInterned now: " + ReferenceEquals(string.IsInterned(again), fresh));
         Console.WriteLine("Intern of a literal is itself: " + ReferenceEquals(string.Intern("intern-me-literal"), lit));
         Console.WriteLine("empty: " + ReferenceEquals(string.Intern(Make("", "")), string.Empty) + " " + ReferenceEquals(string.IsInterned(new string('x', 0)), ""));
+        Console.WriteLine("a static initializer's literal: " + ReferenceEquals(string.Intern(Make("intern-only-in-", "a-static-initializer")), s_pre));
+        string typeName = typeof(NamedOnlyByItsType).Name;
+        Console.WriteLine("a type's name: " + typeName + " " + (string.IsInterned(Make("NamedOnly", "ByItsType")) == null));
+        Console.WriteLine("a type's name interns to itself: " + ReferenceEquals(string.Intern(typeName), typeName));
         try { string.Intern(null!); } catch (ArgumentNullException e) { Console.WriteLine("null: " + e.ParamName); }
         try { string.IsInterned(null!); } catch (ArgumentNullException e) { Console.WriteLine("null: " + e.ParamName); }
     }

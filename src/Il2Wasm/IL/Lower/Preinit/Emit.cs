@@ -125,7 +125,7 @@ public sealed partial class IlCompiler
         {
             _preSeen.Add(o);
             // (a string literal is the module's own, one per text)
-            if (o is PStr { Literal: true } ls) { StringLiteral(ls.S); continue; }
+            if (o is PStr { Literal: true } ls) { IlLiteral(ls.S); continue; } // (string.Intern's pool holds it: InternTable.cs)
             _preObjects.Add(o);
             switch (o)
             {

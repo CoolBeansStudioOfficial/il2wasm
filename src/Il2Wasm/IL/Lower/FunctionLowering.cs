@@ -754,7 +754,7 @@ sealed partial class FunctionLowering
             case Opc.Arg: case Opc.Phi: return;
             case Opc.Const: return; // (materialised where used)
             case Opc.LdNull: E.I32(0); Set(n); return;
-            case Opc.LdStr: E.I32Addr(C.IlLiteral((string)n.X!)); Set(n); return;
+            case Opc.LdStr: E.I32Addr(n.I == Importer.LdStrLiteral ? C.IlLiteral((string)n.X!) : C.StringLiteral((string)n.X!)); Set(n); return;
             case Opc.Retain or Opc.Release when Kind(n) == CountKind.Elided: return;
             case Opc.Retain when n.A[0].Kind == VK.Struct: Rc(n, RcCategory.Naive); Get(n.A[0]); StructCounts(n.A[0].Type!, true); return;
             case Opc.Release when n.A[0].Kind == VK.Struct: Rc(n, RcCategory.Naive); Get(n.A[0]); StructCounts(n.A[0].Type!, false); Clear(n.A[0]); return;
