@@ -11,7 +11,7 @@ runs=3
 if [ "$1" = "--runs" ]; then runs=$2; shift 2; fi
 items=${*:-hello42 hello t021 t022 f07 f177 f178 f193 bench}
 export DOTNET_GCHeapHardLimit=0x300000000
-out=tests/out/dataflow-ab; mkdir -p $out
+out=tests/out/dataflow-ab; mkdir -p $out/def $out/df
 [ -f artifacts/framework/System.Private.CoreLib.dll ] || node tools/build-corelib.mjs > /dev/null 2>&1
 dotnet build tests/Il2Wasm.IL.Tests -c Release -v q -nologo 2>&1 | grep -E " error " | head -3
 export IL2WASM_FRAMEWORK="$(pwd -W 2>/dev/null || pwd)/artifacts/framework"
@@ -32,7 +32,8 @@ src() {
     bench) echo tools/bench/Programs.cs ;;
   esac
 }
-# compile <item> <out.wasm> <log>: one compile, the probe's lines in the log
+# compile <item> <out.wasm> <log>: one compile, the probe's lines in the log. (Both modes write <mode>/<item>.wasm: the program's
+# assembly name comes from the output's file name, so two names would make two modules.)
 compile() {
   if [ $1 = bench ]; then
     node -e "
@@ -54,26 +55,26 @@ for it in $items; do
   [ -n "$(src $it)" ] || { echo "$it: unknown item"; continue; }
   best_d=; best_f=
   for ((i = 0; i < runs; i++)); do
-    t0=$(ms); compile $it $out/$it.def.wasm $out/$it.def.log; t1=$(ms)
-    IL2WASM_DATAFLOW=1 IL2WASM_DATAFLOW_CHECK=log compile $it $out/$it.df.wasm $out/$it.df.log; t2=$(ms)
+    t0=$(ms); compile $it $out/def/$it.wasm $out/def/$it.log; t1=$(ms)
+    IL2WASM_DATAFLOW=1 IL2WASM_DATAFLOW_CHECK=log compile $it $out/df/$it.wasm $out/df/$it.log; t2=$(ms)
     d=$((t1 - t0)); f=$((t2 - t1))
     [ -z "$best_d" ] || [ $d -lt $best_d ] && best_d=$d
     [ -z "$best_f" ] || [ $f -lt $best_f ] && best_f=$f
   done
-  if [ ! -f $out/$it.def.wasm ] || [ ! -f $out/$it.df.wasm ]; then
-    echo "$it: a compile failed (see $out/$it.def.log, $out/$it.df.log)"; continue
+  if [ ! -f $out/def/$it.wasm ] || [ ! -f $out/df/$it.wasm ]; then
+    echo "$it: a compile failed (see $out/def/$it.log, $out/df/$it.log)"; continue
   fi
-  bd=$(stat -c %s $out/$it.def.wasm); bf=$(stat -c %s $out/$it.df.wasm)
+  bd=$(stat -c %s $out/def/$it.wasm); bf=$(stat -c %s $out/df/$it.wasm)
   # (both modules run under the host; their stdout and exit code are compared with each other)
-  node host/run.mjs $out/$it.def.wasm > $out/$it.def.out 2>/dev/null; echo "exit $?" >> $out/$it.def.out
-  node host/run.mjs $out/$it.df.wasm > $out/$it.df.out 2>/dev/null; echo "exit $?" >> $out/$it.df.out
+  node host/run.mjs $out/def/$it.wasm > $out/def/$it.out 2>/dev/null; echo "exit $?" >> $out/def/$it.out
+  node host/run.mjs $out/df/$it.wasm > $out/df/$it.out 2>/dev/null; echo "exit $?" >> $out/df/$it.out
   # (bench prints timings, which differ run to run: its check= values and names are what must agree)
   if [ $it = bench ]; then
-    same=$(cmp -s <(sed -E 's/best_us=[0-9]+ first_us=[0-9]+ //; /peak_bytes|memory/d' $out/$it.def.out) <(sed -E 's/best_us=[0-9]+ first_us=[0-9]+ //; /peak_bytes|memory/d' $out/$it.df.out) && echo yes || echo NO)
+    same=$(cmp -s <(sed -E 's/best_us=[0-9]+ first_us=[0-9]+ //; /peak_bytes|memory/d' $out/def/$it.out) <(sed -E 's/best_us=[0-9]+ first_us=[0-9]+ //; /peak_bytes|memory/d' $out/df/$it.out) && echo yes || echo NO)
   else
-    same=$(cmp -s $out/$it.def.out $out/$it.df.out && echo yes || echo NO)
+    same=$(cmp -s $out/def/$it.out $out/df/$it.out && echo yes || echo NO)
   fi
-  probe=$(grep -h "^dataflow: [0-9]" $out/$it.df.log | tail -1 | sed -E 's/^dataflow: ([0-9]+ methods \([0-9]+ live\)).*(, [0-9]+ nodes not monotone)(, [0-9]+ value rises)?.*/\1\2\3/')
+  probe=$(grep -h "^dataflow: [0-9]" $out/df/$it.log | tail -1 | sed -E 's/^dataflow: ([0-9]+ methods \([0-9]+ live\)).*(, [0-9]+ nodes not monotone)(, [0-9]+ value rises)?.*/\1\2\3/')
   printf '%-8s %9d %9d %+6.1f%% %10d %10d %+6.2f%%  %-6s %s\n' $it $best_d $best_f "$(echo "scale=3; ($best_f - $best_d) * 100 / $best_d" | bc)" $bd $bf "$(echo "scale=4; ($bf - $bd) * 100 / $bd" | bc)" $same "${probe:-(no probe line)}"
 done
 echo "machine: loadavg at end $(cut -d' ' -f1-3 /proc/loadavg)"
