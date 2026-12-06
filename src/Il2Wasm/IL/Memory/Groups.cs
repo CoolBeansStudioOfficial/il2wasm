@@ -2939,12 +2939,23 @@ public sealed class GroupFactsAdapter : IGroupFacts
         }
         // (a node the analysis did not see: by the value's type alone, as the default does)
         if (!_g.Knows(m, n))
-            return StoreKinds.RefStore(n) is { } rs && AddressStoreMayLink(n.Op == Opc.StInd && n.A[0].Type is ByRefType b ? b.ParameterType : rs.SlotType) ? StoreKind.LinkAt : StoreKind.Plain;
-        if (k is StoreKind.LinkAt or StoreKind.Link or StoreKind.Fresh or StoreKind.Iso) return StoreKind.LinkAt;
+            return Direct(n, StoreKinds.RefStore(n) is { } rs && AddressStoreMayLink(n.Op == Opc.StInd && n.A[0].Type is ByRefType b ? b.ParameterType : rs.SlotType) ? StoreKind.LinkAt : StoreKind.Plain);
+        if (k is StoreKind.LinkAt or StoreKind.Link or StoreKind.Fresh or StoreKind.Iso) return Direct(n, StoreKind.LinkAt);
         // (a store through an address the analysis calls plain, of a value a member's slot can hold: the slot may be a
         // struct's reference inside an Inside slot (c201), so the run time asks, Rt.SlotOwner; IL2WASM_TRUST_ADDRESS_KINDS=1:
         // the analysis's answer)
-        return !s_trustAddressKinds && StoreKinds.RefStore(n) is { } r && AddressStoreMayLink(r.SlotType) ? StoreKind.LinkAt : StoreKind.Plain;
+        return Direct(n, !s_trustAddressKinds && StoreKinds.RefStore(n) is { } r && AddressStoreMayLink(r.SlotType) ? StoreKind.LinkAt : StoreKind.Plain);
+    }
+
+    /// <summary>Piece 4b, step 1: a LinkAt whose address is directly a field or element address of an object in hand
+    /// (StoreKinds.DirectSlot) into no slot of any member is Plain: a field no cycle-capable type has as Inside, or an
+    /// element of an array no cycle-capable array type can be (Rt.SlotOwner's answer there is always 0). One into such a
+    /// slot stays LinkAt here and links on its object in the lowering (Lower/RootLinks.cs).</summary>
+    StoreKind Direct(Node n, StoreKind k)
+    {
+        if (k != StoreKind.LinkAt || StoreKinds.DirectSlot(n) is not { } d) return k;
+        if (StoreKinds.RootLinksBreak && (d.Root.Type is not { } rt || SccOf(rt) == 0)) return StoreKind.Plain;
+        return (d.Element ? ArrayMayLink(d.Root.Type) : IsInsideField(d.Field!)) ? k : StoreKind.Plain;
     }
 
     /// <summary>A store into an Inside slot through its object: Fresh where the analysis proved the container fresh

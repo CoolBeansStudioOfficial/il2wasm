@@ -81,6 +81,56 @@ public static class StoreKinds
     public static IGroupFacts For(ProgramSolution? sol, IReadOnlyList<TypeDesc> constructed) =>
         Off ? NoGroups.Instance : Provider != null ? Provider(sol, constructed) : SimpleGroups.Build(sol, constructed);
 
+    /// <summary>IL2WASM_NO_ROOT_LINKS=1: every store through an address that can land in an Inside slot is LinkAt (the
+    /// run time finds the slot's object), as before shift 2 piece 4b.</summary>
+    public static readonly bool NoRootLinks = Environment.GetEnvironmentVariable("IL2WASM_NO_ROOT_LINKS") == "1";
+    /// <summary>IL2WASM_ROOT_LINKS_BREAK=1 (the negative twin of tests c589-c590, wrong on purpose): a direct slot is a
+    /// member's only when the root's static type is itself cycle-capable, else Plain. A covariant Base[] that is a
+    /// Derived[], or a field declared on a class that is never a member itself, then misses its links and leaks.</summary>
+    public static readonly bool RootLinksBreak = Environment.GetEnvironmentVariable("IL2WASM_ROOT_LINKS_BREAK") == "1";
+
+    /// <summary>The object a reference store through an address writes into, when the address is directly a field
+    /// address of an object in hand (ldflda, through the field addresses of structs nested in that field) or an
+    /// element address of an array in hand (ldelema, then the fields of a struct element), with the types agreeing at
+    /// each step: the object, whether the slot is an array's element, and the object's field the slot is in (null for
+    /// an element). Null for anything else: address arithmetic (Unsafe.Add, pointers: not bounds-checked, it may leave
+    /// the object), a call's returned address (CollectionsMarshal.AsSpan(list) points into list._items, not list), a
+    /// box's data, a reinterpreted address (Unsafe.As: a field address of another type), or a value stored at an
+    /// address that is no reference slot. Shift 2 piece 4b, step 1 (SHIFT-2.md 5.8).</summary>
+    public static (Node Root, bool Element, FieldDesc? Field)? DirectSlot(Node site)
+    {
+        if (NoRootLinks) return null;
+        Node a;
+        // (need: the struct type the address must point to; null: a reference-typed slot)
+        TypeDesc? need;
+        if (site.Op == Opc.StInd && site.A.Length > 1 && site.A[1].Kind == VK.Ref) { a = site.A[0]; need = null; }
+        else if (site.Op == Opc.StFld && site.A.Length > 1 && site.A[0].Kind == VK.Ptr && site.A[1].Kind == VK.Ref && site.X is FieldDesc sf
+            && Kinds.Of(sf.FieldType) == VK.Ref && sf.OwningType.IsValueType) { a = site.A[0]; need = sf.OwningType; }
+        else return null;
+        for (int guard = 0; guard < 16; guard++)
+        {
+            if (a.Op == Opc.LdFldA && a.A.Length == 1 && a.X is FieldDesc g && !g.IsStatic)
+            {
+                bool fits = need == null ? Kinds.Of(g.FieldType) == VK.Ref : g.FieldType == need && Kinds.Of(g.FieldType) == VK.Struct;
+                if (!fits) return null;
+                var x = a.A[0];
+                if (x.Kind == VK.Ref) return g.OwningType.IsValueType || x.Op is Opc.LdNull or Opc.Const ? null : (x, false, g);
+                if (x.Kind != VK.Ptr || !g.OwningType.IsValueType) return null;
+                need = g.OwningType;
+                a = x;
+                continue;
+            }
+            if (a.Op == Opc.LdElemA && a.A.Length >= 2 && a.X is TypeDesc et && a.A[0] is { Kind: VK.Ref } arr && arr.Op is not (Opc.LdNull or Opc.Const)
+                && arr.Type is ArrayType { IsSzArray: true } at && at.ElementType == et)
+            {
+                bool fits = need == null ? Kinds.Of(et) == VK.Ref : et == need && Kinds.Of(et) == VK.Struct;
+                return fits ? (arr, true, null) : null;
+            }
+            return null;
+        }
+        return null;
+    }
+
     /// <summary>A store of a reference value at this node (the value stored, and the slot's type); null when the node is
     /// no such store.</summary>
     public static (Node Value, TypeDesc SlotType)? RefStore(Node n) => n.Op switch
