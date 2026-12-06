@@ -23,8 +23,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
-          dotnet-quality: preview
-      - run: rm -f global.json
+          dotnet-quality: ga
       - uses: actions/setup-node@v4
         with:
           node-version: 24

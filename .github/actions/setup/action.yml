@@ -8,10 +8,8 @@ runs:
     - uses: actions/setup-dotnet@v4
       with:
         dotnet-version: 11.0.x
-        dotnet-quality: preview
-    # (global.json asks for the released 11.0.100; until the runners' feed has it, the newest 11.0 SDK there builds)
-    - shell: pwsh
-      run: Remove-Item global.json
+        dotnet-quality: ga
+    # (global.json takes any 11.0 SDK from 11.0.100-rc.3 up, the newest installed: here the released one)
     - uses: actions/setup-node@v4
       with:
         node-version: 24
