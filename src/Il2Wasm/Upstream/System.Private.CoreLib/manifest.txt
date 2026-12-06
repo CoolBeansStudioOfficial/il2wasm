@@ -34,6 +34,8 @@ substitute	method	System.Runtime.CompilerServices.RuntimeFeature	System.Boolean 
 substitute	method	System.Reflection.Emit.AssemblyBuilder	System.Void EnsureDynamicCodeSupported()	
 substitute	method	System.Reflection.Emit.DynamicMethod	System.Reflection.Module GetDynamicMethodsModule()	=>Il2Wasm.Runtime.Rt.DynamicMethodsModule
 substitute	method	System.Exception	System.String GetStackTrace()	=>Il2Wasm.Runtime.Rt.StackTraceOf
+substitute	method	System.String	System.String InternalIntern(System.String)	=>Il2Wasm.Runtime.InternPool.Intern
+substitute	method	System.String	System.String InternalIsInterned(System.String)	=>Il2Wasm.Runtime.InternPool.IsInterned
 substitute	method	System.Diagnostics.StackTrace	System.String ToString(System.Diagnostics.StackTrace/TraceFormat)	=>Il2Wasm.Runtime.Rt.EmptyTrace
 substitute	method	System.Diagnostics.StackTrace	System.Void ToString(System.Diagnostics.StackTrace/TraceFormat,System.Text.StringBuilder)	=>Il2Wasm.Runtime.Rt.TraceTextInto
 substitute	method	System.Diagnostics.StackFrame	System.Reflection.MethodBase GetMethod()	=>Il2Wasm.Runtime.Meta.FrameMethodOf

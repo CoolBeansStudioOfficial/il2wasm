@@ -1256,6 +1256,7 @@ public sealed partial class IlCompiler
             // (reflection's tables, empty for now: no assembly, resource, name or instance records are kept yet; a
             // type has no reflection record and no generic parameter is a type with an id)
             // (the assemblies and their kept attributes, the manifest resources: Assemblies.cs)
+            case "InternPool.Literals": _internWanted = true; e.I32Addr(new LateAddr(() => _internTable!.Address)); fl.SetResult(n); return true;
             case "TypeInfo.AssemblyNames": _assembliesWanted = true; e.I32Addr(new LateAddr(() => _assemblyTable!.Address)); fl.SetResult(n); return true;
             case "TypeInfo.ManifestResources": _assembliesWanted = true; _resourcesWanted = true; e.I32Addr(new LateAddr(() => _resourceTable!.Address)); fl.SetResult(n); return true;
             case "TypeInfo.FieldPlans":
@@ -1887,6 +1888,7 @@ public sealed partial class IlCompiler
         EmitDelegateMethods();
         EmitCreateInstance(Final);
         EmitAssemblyTables(Final);
+        EmitInternTable(); // (string.Intern's literal table, when the runtime asks for it: InternTable.cs)
         EmitFinSwapLate(); // (the finalizer thread's statics, once every block of thread statics is known: Finalizers.cs)
     }
 
