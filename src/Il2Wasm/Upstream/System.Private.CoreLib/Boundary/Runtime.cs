@@ -2079,8 +2079,27 @@ namespace Il2Wasm.Runtime
                 int s = RoundSmall(size), heads = t_heads;
                 if ((uint)(s - 16) <= MaxSmall - 16 && heads != 0)
                 {
-                    int own = OwnPage(addr);
-                    if (own != 0) { PagePut(own, addr); return; }
+                    // (OwnPage and PagePut written out: the free is whole in this function, so an engine that puts it
+                    // into its caller before it has run it alone has nothing left to call)
+                    int e = MapGet(addr);
+                    int own = (e & 7) == 4 && Mem.LoadI32((e & ~7) + 8) == ThreadId() + 1 ? e & ~7 : 0;
+                    if (own != 0)
+                    {
+                        Mem.StoreI32(addr, 0);
+                        int used = Mem.LoadI32(own + 16) - 2;
+                        Mem.StoreI32(own + 16, used);
+                        if (used < 2) { Mem.StoreI32(own, 0); Mem.StoreI32(own + 12, own + PageHead); }
+                        else { Mem.StoreI32(addr + 8, Mem.LoadI32(own)); Mem.StoreI32(own, addr); }
+                        int fl = Mem.LoadI32(own + 20);
+                        if ((fl & 1) == 0)
+                        {
+                            Mem.StoreI32(own + 20, fl | 1);
+                            int row = heads + AvailTable + ((used & 1) * Classes + (fl >> 1)) * 4;
+                            Mem.StoreI32(own + 4, Mem.LoadI32(row));
+                            Mem.StoreI32(row, own);
+                        }
+                        return;
+                    }
                     int slot = heads + (s >> 2) * 4;
                     Mem.StoreI32(addr, 0);
                     Mem.StoreI32(addr + 8, Mem.LoadI32(slot));
