@@ -63,7 +63,7 @@ the rule.
      official `dotnet-install.sh --channel 11.0 --quality preview`.
   2. Install Node 24.
   3. Run `dotnet build il2wasm.sln -c Release`, then `node tools/build-corelib.mjs`.
-  4. Install Emscripten 3.1.56 only if you measure against NativeAOT-LLVM.
+  4. Install Emscripten 3.1.56 (`emsdk install 3.1.56 && emsdk activate 3.1.56`) before step 3's corelib build: its native libraries (Brotli, f670) need it, and NativeAOT-LLVM measurements use it.
 - **Verify in your container**, never by waiting on GitHub:
   - before you call anything done, run `tests/Il2Wasm.IL.Tests/bin/Release/net11.0/Il2Wasm.IL.Tests` (the default
     suite), then with `cycles`, then with `threads`, each shipped and checked (`IL2WASM_IL_CHECKED=1`);
