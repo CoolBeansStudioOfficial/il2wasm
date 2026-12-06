@@ -2955,7 +2955,8 @@ public sealed class GroupFactsAdapter : IGroupFacts
     {
         if (k != StoreKind.LinkAt || StoreKinds.DirectSlot(n) is not { } d) return k;
         if (StoreKinds.RootLinksBreak && (d.Root.Type is not { } rt || SccOf(rt) == 0)) return StoreKind.Plain;
-        return (d.Element ? ArrayMayLink(d.Root.Type) : IsInsideField(d.Field!)) ? k : StoreKind.Plain;
+        // (verified: kept LinkAt, its store asserts the run time's answer is no member, Lower/RootLinks.cs)
+        return (d.Element ? ArrayMayLink(d.Root.Type) : IsInsideField(d.Field!)) || StoreKinds.VerifyRootLinks ? k : StoreKind.Plain;
     }
 
     /// <summary>A store into an Inside slot through its object: Fresh where the analysis proved the container fresh

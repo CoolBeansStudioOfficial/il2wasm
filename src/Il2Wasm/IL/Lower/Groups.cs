@@ -48,6 +48,12 @@ public sealed partial class IlCompiler
         return StoreKinds.For(Solution, Solution.Constructed);
     }
 
+    readonly System.Collections.Concurrent.ConcurrentDictionary<TypeDesc, bool> _arrayMayLink = new();
+    /// <summary>Some cycle-capable array type is one an array of this static type can be (Memory/Groups.cs's
+    /// ArrayMayLink, for the lowering: piece 4b's root links).</summary>
+    internal bool ArrayMayLink(TypeDesc? staticType) => staticType == null ? Groups.AnyArray
+        : _arrayMayLink.GetOrAdd(staticType, t => Groups.CycleTypes.Any(c => c is ArrayType && c.CanCastTo(t)));
+
     WasmFunction ArenaRt(string name) => FunctionFor(CoreMethod("Il2Wasm.Runtime", "Rt", name));
 
     /// <summary>Rt.ArenaLink(value, container, slot) -> value and Rt.ArenaUnlink(old, container, slot).</summary>

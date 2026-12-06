@@ -1,6 +1,8 @@
 #nullable enable
 using Il2Wasm.IL.Ir;
 using Il2Wasm.IL.Memory;
+using Internal.TypeSystem;
+using WOp = Il2Wasm.Wasm.Op;
 
 namespace Il2Wasm.IL.Lower;
 
@@ -15,7 +17,8 @@ namespace Il2Wasm.IL.Lower;
 //   - an array: Rt.SlotOwner gives the array whenever its type is cycle-capable (an array type is exactly when its
 //     elements are Inside), and Rt.ArenaLink on an array of another group, or of none, is the plain store again. So
 //     the array's dynamic type (a covariant Base[] that is a Derived[]) does not matter.
-// A field the groups do not call Inside is no slot of any member: such a store is Plain (Memory/Groups.cs KindOf).
+// A field the groups do not call Inside is no slot of any member: such a store is Plain (Memory/Groups.cs KindOf);
+// under IL2WASM_VERIFY_ROOT_LINKS=1 or the checked build it stays LinkAt here, after Rt.VerifyRootPlain's assertion.
 // The threads build's store region still locks at the address (StoreLockAtIf, which finds the same object).
 // IL2WASM_NO_ROOT_LINKS=1: off.
 sealed partial class FunctionLowering
@@ -23,8 +26,20 @@ sealed partial class FunctionLowering
     partial void RootLink(Node site, ref Node? root, ref bool element)
     {
         if (StoreKinds.DirectSlot(site) is not { } d) return;
-        if (!d.Element && !C.Groups.IsInsideField(d.Field!)) return;
+        bool member = d.Element ? ArrayMayLink(d.Root.Type) : C.Groups.IsInsideField(d.Field!);
+        if (!member)
+        {
+            if (!StoreKinds.VerifyRootLinks) return;
+            // (the slot's address, as the store computes it: the address operand, a struct field's offset added)
+            Get(site.A[0]);
+            if (site.Op == Opc.StFld && site.X is FieldDesc f && Types.IlContext.FieldOffset(f) is var off and not 0) { E.I32(off); E.Op(WOp.I32Add); }
+            E.Call(C.CoreFn("Rt", "VerifyRootPlain"));
+            return;
+        }
         root = d.Root;
         element = d.Element;
     }
+
+    /// <summary>Some cycle-capable array type is one an array of this static type can be (Memory/Groups.cs's ArrayMayLink).</summary>
+    bool ArrayMayLink(TypeDesc? staticType) => C.ArrayMayLink(staticType);
 }

@@ -5945,6 +5945,16 @@ namespace Il2Wasm.Runtime
             s_recip = t;
         }
 
+        /// <summary>IL2WASM_VERIFY_ROOT_LINKS=1 or the checked build (shift 2 piece 4b, a check, never shipped): a store
+        /// the compiler made plain because its address is directly into a slot no member has (Memory/Groups.cs KindOf)
+        /// must be one Rt.SlotOwner finds no member for: traps otherwise.</summary>
+        public static void VerifyRootPlain(int slot)
+        {
+            if (SlotOwner(slot) == 0) return;
+            ChkSay("verify: a store taken for plain by its address (piece 4b) is into a member's slot, offset " + (slot - SlotOwner(slot)));
+            Mem.StoreI32(-4, 0);
+        }
+
         /// <summary>ArenaLink for a slot known by its address: the value to store (owned).</summary>
         public static int ArenaLinkAt(int val, int slot)
         {
