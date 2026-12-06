@@ -11,8 +11,8 @@ blob=$(git hash-object -w "$tmp"); rm -f "$tmp"
 tag=$(head -1 "$msg" | cut -d: -f1)
 export GIT_INDEX_FILE=$(mktemp -u)
 for i in 1 2 3 4 5 6; do
-  git fetch -q origin coord
-  parent=$(git rev-parse origin/coord)
+  git fetch -q origin coord 2>/dev/null || { sleep 2; continue; }
+  parent=$(git ls-remote origin refs/heads/coord | cut -f1); [ -n "$parent" ] || { sleep 2; continue; }; git cat-file -e "$parent" 2>/dev/null || git fetch -q origin coord 2>/dev/null
   git read-tree "$parent"
   git update-index --add --cacheinfo 100644 "$blob" "$name"
   tree=$(git write-tree)
