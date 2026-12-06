@@ -1,38 +1,51 @@
 // live: 0
-// string.Intern from several threads at once (Boundary/InternPool.cs, the pool under its lock): every thread's copy of one
-// text interns to one object, the first that joined the pool, and a literal's text to the literal on every thread.
+// string.Intern from several threads at once (Boundary/InternPool.cs, the pool under its lock): workers released together
+// intern equal fresh strings, each its own copy of one text: every copy interns to one object, the first that joined the pool,
+// and a literal's text to the literal on every thread. The pooled objects are then held and dropped by every worker at once,
+// many times (their counts are touched by all the workers: they are no worker's own).
 using System;
 using System.Threading;
 
 static class Program
 {
+    const int N = 4, Texts = 10, Rounds = 2000;
+
     static void Main()
     {
-        const int n = 4;
-        var got = new string[n][];
-        var threads = new Thread[n];
-        for (int t = 0; t < n; t++)
+        var got = new string[N][];
+        var threads = new Thread[N];
+        int ready = 0;
+        for (int t = 0; t < N; t++)
         {
             int me = t;
             threads[t] = new Thread(() =>
             {
-                var mine = new string[50];
-                for (int i = 0; i < mine.Length; i++) mine[i] = string.Intern(string.Concat("pooled-", (i % 10).ToString()));
+                Interlocked.Increment(ref ready);
+                while (Volatile.Read(ref ready) < N) Thread.SpinWait(1);
+                var mine = new string[Texts];
+                var held = new string[Texts];
+                for (int r = 0; r < Rounds; r++)
+                    for (int i = 0; i < Texts; i++)
+                    {
+                        string copy = string.Concat("pooled-", i.ToString());
+                        string pooled = string.Intern(copy);
+                        if (r == 0) mine[i] = pooled;
+                        else if (!ReferenceEquals(pooled, mine[i]) || !ReferenceEquals(string.IsInterned(copy), pooled)) mine[i] = null;
+                        held[(i + r) % Texts] = pooled;
+                    }
                 got[me] = mine;
             });
         }
         foreach (var th in threads) th.Start();
         foreach (var th in threads) th.Join();
         bool one = true;
-        for (int k = 0; k < 10; k++)
-        {
-            var first = got[0][k];
-            for (int t = 0; t < n; t++) for (int i = k; i < 50; i += 10) one &= ReferenceEquals(got[t][i], first);
-        }
+        for (int k = 0; k < Texts; k++)
+            for (int t = 0; t < N; t++) one &= got[t][k] != null && ReferenceEquals(got[t][k], got[0][k]);
         Console.WriteLine("one object per text: " + one);
+        Console.WriteLine("the main thread's copy interns to it: " + ReferenceEquals(string.Intern(string.Concat("pooled-", "3")), got[0][3]));
         string lit = "pooled-literal";
-        var seen = new bool[n];
-        for (int t = 0; t < n; t++) { int me = t; threads[t] = new Thread(() => seen[me] = ReferenceEquals(string.Intern(string.Concat("pooled-", "literal")), lit)); threads[t].Start(); }
+        var seen = new bool[N];
+        for (int t = 0; t < N; t++) { int me = t; threads[t] = new Thread(() => seen[me] = ReferenceEquals(string.Intern(string.Concat("pooled-", "literal")), lit)); threads[t].Start(); }
         foreach (var th in threads) th.Join();
         Console.WriteLine("the literal on every thread: " + string.Join(",", seen));
     }
