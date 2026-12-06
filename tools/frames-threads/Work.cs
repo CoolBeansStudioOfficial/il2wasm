@@ -3,8 +3,12 @@
 //   Worker   one thread's private game state: a particle system (pchurn) or a scene tree with parent links (ptree),
 //            as tools/frames/Frames.cs's churn and tree, in fields of an object made by the thread that runs it.
 //            Its types (WParticle, WEntity) are stored nowhere another thread can reach.
-//   Jobs     work items and results handed between threads through two queues under a lock (shared).
+//   Jobs     work items and results handed between threads through two queues under a lock (shared), or through two
+//            ConcurrentQueues without a lock (handoff: every item made on one thread and freed on another)
+//   LockWork a Dictionary every thread uses under one lock (lock): each thread inserts, finds and removes items of
+//            its own key range, so the result does not depend on the interleaving while every operation contends
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text;
@@ -119,12 +123,43 @@ static class Jobs
     /// <summary>The frame's work items, made by the thread that hands them out.</summary>
     public static void Post(int f)
     {
+        for (int i = 0; i < PerFrame; i++) In.Put(Make(f * PerFrame + i));
+    }
+    static Job Make(int id)
+    {
+        var d = new int[48 + (int)(Next() & 15)];
+        for (int k = 0; k < d.Length; k++) d[k] = (int)(Next() & 1023);
+        return new Job { Id = id, Data = d, Label = s_labels[Next() & 15] };
+    }
+
+    // (handoff: the same items and results through two ConcurrentQueues, no lock; the takers spin)
+    public static readonly ConcurrentQueue<Job> HIn = new();
+    public static readonly ConcurrentQueue<JobResult> HOut = new();
+    public static void HPost(int f)
+    {
+        for (int i = 0; i < PerFrame; i++) HIn.Enqueue(Make(f * PerFrame + i));
+    }
+    /// <summary>Takes and processes items while there are any: the workers' loop body, and the main thread's while it
+    /// waits for the frame's results. False when the queue is empty or a stop item was taken (stop says which).</summary>
+    public static bool HWork(out bool stop)
+    {
+        stop = false;
+        if (!HIn.TryDequeue(out var j)) return false;
+        if (j.Id < 0) { stop = true; return false; }
+        HOut.Enqueue(Process(j));
+        return true;
+    }
+    /// <summary>The frame's results taken back, helping with the items while they are not all done.</summary>
+    public static long HCollect()
+    {
+        long sum = 0;
         for (int i = 0; i < PerFrame; i++)
         {
-            var d = new int[48 + (int)(Next() & 15)];
-            for (int k = 0; k < d.Length; k++) d[k] = (int)(Next() & 1023);
-            In.Put(new Job { Id = f * PerFrame + i, Data = d, Label = s_labels[Next() & 15] });
+            JobResult? r;
+            while (!HOut.TryDequeue(out r)) if (!HWork(out _)) Thread.Yield();
+            sum += r.Sum + r.Text.Length + (r.Id & 7);
         }
+        return sum;
     }
 
     /// <summary>One item's work: sums, a sort of a copy, a string.</summary>
@@ -149,6 +184,61 @@ static class Jobs
             sum += r.Sum + r.Text.Length + (r.Id & 7);
         }
         return sum;
+    }
+}
+
+sealed class LItem { public int Key; public string Name = ""; public int Uses; }
+
+/// <summary>The lock scene's work: one Dictionary every thread uses, every operation under one lock.</summary>
+static class LockWork
+{
+    public const int Ops = 400, Live = 256, Range = 4000000;
+    public static readonly Dictionary<int, LItem> Map = new();
+    static readonly string[] s_words = "ore wood stone iron gold gem fish meat herb cloth rope nail plank brick glass coal".Split(' ');
+
+    /// <summary>One thread's state: its seed and the next key of its range.</summary>
+    public sealed class Mine
+    {
+        public uint Seed; public int Next; public readonly int Base;
+        public Mine(int id) { Seed = 4242 + (uint)id * 7919; Base = id * Range; }
+    }
+
+    /// <summary>One frame of one thread: Ops times, under the lock, an insert of a new item, the removal of the item
+    /// Live keys older, and a lookup of a recent key of its own range, which counts a use.</summary>
+    public static long Frame(Mine m)
+    {
+        long sum = 0;
+        for (int i = 0; i < Ops; i++)
+        {
+            m.Seed = m.Seed * 1664525u + 1013904223u;
+            uint r = m.Seed >> 8;
+            int key = m.Base + m.Next++;
+            var item = new LItem { Key = key, Name = s_words[r & 15] };
+            lock (Map)
+            {
+                Map[key] = item;
+                if (Map.Remove(key - Live, out var old)) sum += old.Name.Length + old.Uses;
+                if (Map.TryGetValue(key - (int)((r >> 4) & (Live - 1)), out var it)) { it.Uses++; sum += it.Key & 7; }
+            }
+        }
+        return sum;
+    }
+
+    /// <summary>One thread's frames, timed (the scene lockN runs N of these at once; lock0 one, without threads).</summary>
+    public static long Run(int id, int warm, int frames, out long[] times)
+    {
+        var m = new Mine(id);
+        long check = 0;
+        times = new long[frames];
+        for (int f = 0; f < warm + frames; f++)
+        {
+            long a = Report.Now();
+            check += Frame(m);
+            if (f >= warm) times[f - warm] = Report.Now() - a;
+        }
+        // (its items let go: the map holds no one's items once every thread is done)
+        lock (Map) for (int k = m.Next - Live; k < m.Next; k++) if (Map.Remove(m.Base + k, out var old)) check += old.Uses;
+        return check;
     }
 }
 
@@ -268,5 +358,24 @@ static class Single
             if (f >= Warm) times[f - Warm] = Report.Now() - a;
         }
         Report.Print(scene, new[] { times }, check, Report.Now() - t0);
+    }
+    public static void Handoff(string scene)
+    {
+        long t0 = Report.Now(), check = 0;
+        var times = new long[Frames];
+        for (int f = 0; f < Warm + Frames; f++)
+        {
+            long a = Report.Now();
+            Jobs.HPost(f);
+            check += Jobs.HCollect();
+            if (f >= Warm) times[f - Warm] = Report.Now() - a;
+        }
+        Report.Print(scene, new[] { times }, check, Report.Now() - t0);
+    }
+    public static void Lock(string scene)
+    {
+        long t0 = Report.Now();
+        long check = LockWork.Run(0, Warm, Frames, out var times);
+        Report.Print(scene, new[] { times }, check + LockWork.Map.Count, Report.Now() - t0);
     }
 }

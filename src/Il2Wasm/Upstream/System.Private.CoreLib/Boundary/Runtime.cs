@@ -1801,7 +1801,7 @@ namespace Il2Wasm.Runtime
         // so an unreachable count is a lower bound). What is live (a block whose count word is not zero) and unmarked is reported by type.
         // The thread statics of a thread that has ended are not roots: an object only they hold shows as unreachable.
         [Intrinsic] static extern int StaticsEnd();
-        static int s_rbm, s_rstack, s_rtop, s_rcap, s_rReach, s_rUnreach, s_rShown;
+        static int s_rbm, s_rbmWords, s_rstack, s_rtop, s_rcap, s_rReach, s_rUnreach, s_rShown;
 
         // The stack and the thread statics' block of each thread started (a build with the heap report only), kept as their complement so that
         // the table does not look like addresses to the mark pass: a thread still running holds objects there, and they are roots.
@@ -1866,6 +1866,7 @@ namespace Il2Wasm.Runtime
             int b = MsBlockOf(v);
             if (b == 0 || b == s_rbm - 8 || b == s_rstack - 8) return;
             int bit = (b - s_runLo) >> 2;
+            if ((bit >> 5) >= s_rbmWords) return; // (past the bitmap: a block made after it, MsReach)
             int at = s_rbm + ((bit >> 5) << 2), w = Mem.LoadI32(at), mask = 1 << (bit & 31);
             if ((w & mask) != 0) return;
             Mem.StoreI32(at, w | mask);
@@ -1876,6 +1877,7 @@ namespace Il2Wasm.Runtime
         {
             if (b == s_rbm - 8 || b == s_rstack - 8) return;
             int bit = (b - s_runLo) >> 2;
+            if ((bit >> 5) >= s_rbmWords) return; // (past the bitmap: not looked at)
             if ((Mem.LoadI32(s_rbm + ((bit >> 5) << 2)) & (1 << (bit & 31))) != 0) { s_rReach++; return; }
             // (an object's count word is its count: one that is below zero is never freed, which is not a leak (a preinitialized object, an
             // immortal one), and one of over a million is the first word of a large block that is no object, such as a big table)
@@ -1889,11 +1891,17 @@ namespace Il2Wasm.Runtime
 
         static void MsReach()
         {
+            // The workers stop first, then the walk sizes its bitmap: a block a worker made after the bitmap was sized lay past
+            // its end, so its mark bit was written into the mark stack, which overwrote it, and a block that was marked read
+            // back as unmarked (t035's LifoBlockerNode, made by a pool worker going idle while main returned: reported as not
+            // reachable though a static, the semaphore and the worker's thread statics all held it). The bitmap covers the heap
+            // up to its own end (the mark stack is made before it; the bitmap's own block is the last the walk makes).
+            bool parked = MsParkWorkers();
+            s_rcap = 1 << 18; s_rstack = Alloc(s_rcap * 4); s_rtop = 0; s_rReach = 0; s_rUnreach = 0; s_rShown = 0;
             int lo = s_runLo, top = s_top;
             int words = (((top - lo) >> 2) >> 5) + 2;
-            s_rbm = Alloc(words * 4); Mem.Fill(s_rbm, 0, words * 4);
-            s_rcap = 1 << 18; s_rstack = Alloc(s_rcap * 4); s_rtop = 0; s_rReach = 0; s_rUnreach = 0; s_rShown = 0;
-            bool parked = MsParkWorkers();
+            words += ((words * 4 + PageSize) >> 7) + 2; // (room for the bitmap's own block, made above the top)
+            s_rbm = Alloc(words * 4); Mem.Fill(s_rbm, 0, words * 4); s_rbmWords = words;
             int end = StaticsEnd();
             for (int a = 16; a + 4 <= end; a += 4) MsMark(Mem.LoadI32(a));
             // the threads still running: their thread statics' blocks and their stacks (the frames of a worker blocked in a wait)

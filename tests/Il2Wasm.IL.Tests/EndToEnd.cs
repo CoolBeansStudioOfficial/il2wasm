@@ -282,6 +282,36 @@ static class EndToEnd
                         c.True($"{name}: {tn} is {words[0]} to threads (the analysis says {(may ? "shared" : "local")})", t != null && info.Escape != null && may == (words[0] == "shared"));
                     }
                 }
+                // ("// thread-class: sendable Job, Result" (or local, shared): the class of the program's class by its allocation sites, the
+                // join over them (docs/design/SHIFT-3.md 2.1: Sendable objects move between threads only through a proven handoff slot);
+                // IL2WASM_NO_HANDOFF=1 or IL2WASM_NO_SITE_TOKENS=1: sendable reads as shared)
+                foreach (var cl in lines.Where(l => l.StartsWith("// thread-class: ")))
+                {
+                    var words = cl[17..].Split(' ', 2);
+                    // (and while the escape is built after lowering took bodies, HandoffBlind: until shift 2's ProgramSolution.Freeze builds it first)
+                    bool noHandoff = Environment.GetEnvironmentVariable("IL2WASM_NO_HANDOFF") == "1" || Environment.GetEnvironmentVariable("IL2WASM_NO_SITE_TOKENS") == "1"
+                        || info.Escape is { HandoffBlind: true };
+                    if (info.Escape is { HandoffBlind: true } && words[0] == "sendable") c.Info($"{name}: the handoff proof is blind (the escape was built after lowering took bodies): sendable reads as shared");
+                    var wantClass = words[0] == "sendable" && noHandoff ? "shared" : words[0];
+                    foreach (var tn in words[1].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var t = info.Types.Values.FirstOrDefault(x => x is Internal.TypeSystem.MetadataType mt && mt.GetName() == tn && x.GetTypeDefinition() is Internal.TypeSystem.Ecma.EcmaType et && ReferenceEquals(et.Module, info.Program));
+                        var said = t != null && info.Escape != null ? info.Escape.ClassReport(t).ToString().ToLowerInvariant() : "?";
+                        c.True($"{name}: {tn} is {wantClass} (the analysis says {said})", said == wantClass);
+                    }
+                }
+                // ("// monitor-local: no Box, Gate" (or yes): whether a lock on an object of the class may take the thread's own table
+                // (IThreadFacts.MonitorLocal's whole-program condition, Lower/MonitorElision.cs); "no" pins the soundness side)
+                foreach (var ml in lines.Where(l => l.StartsWith("// monitor-local: ")))
+                {
+                    var words = ml[18..].Split(' ', 2);
+                    foreach (var tn in words[1].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var t = info.Types.Values.FirstOrDefault(x => x is Internal.TypeSystem.MetadataType mt && mt.GetName() == tn && x.GetTypeDefinition() is Internal.TypeSystem.Ecma.EcmaType et && ReferenceEquals(et.Module, info.Program));
+                        bool said = t != null && info.Escape != null && info.Escape.MonitorLocalReport(t);
+                        c.True($"{name}: a lock on {tn} is {(words[0] == "yes" ? "" : "not ")}elided (the analysis says {(said ? "yes" : "no")})", t != null && info.Escape != null && said == (words[0] == "yes"));
+                    }
+                }
                 // ("// groups: local Node" / "// groups: shared Node": the arenas of the class's cycle component are made of objects no two
                 // threads reach (Rt.GroupLocalType, no group lock for them), or not; IL2WASM_NO_LOCAL_GROUPS=1: shared)
                 foreach (var gl in lines.Where(l => l.StartsWith("// groups: ")))

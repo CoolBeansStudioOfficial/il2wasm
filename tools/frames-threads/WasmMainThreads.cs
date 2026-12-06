@@ -33,4 +33,20 @@ static class WasmMainThreads
     [UnmanagedCallersOnly(EntryPoint = "shared2")] static void Shared2() => Threaded.Shared("shared2", 2);
     [UnmanagedCallersOnly(EntryPoint = "shared4")] static void Shared4() => Threaded.Shared("shared4", 4);
     [UnmanagedCallersOnly(EntryPoint = "shared8")] static void Shared8() => Threaded.Shared("shared8", 8);
+    [UnmanagedCallersOnly(EntryPoint = "spin3")] static void Spin3() => Threaded.Spin("spin3", 3);
+    [UnmanagedCallersOnly(EntryPoint = "spin5")] static void Spin5() => Threaded.Spin("spin5", 5);
+    [UnmanagedCallersOnly(EntryPoint = "spin6")] static void Spin6() => Threaded.Spin("spin6", 6);
+    [UnmanagedCallersOnly(EntryPoint = "spin7")] static void Spin7() => Threaded.Spin("spin7", 7);
+    [UnmanagedCallersOnly(EntryPoint = "handoff1")] static void Handoff1() => Threaded.Handoff("handoff1", 1);
+    [UnmanagedCallersOnly(EntryPoint = "handoff2")] static void Handoff2() => Threaded.Handoff("handoff2", 2);
+    [UnmanagedCallersOnly(EntryPoint = "handoff3")] static void Handoff3() => Threaded.Handoff("handoff3", 3);
+    [UnmanagedCallersOnly(EntryPoint = "handoff4")] static void Handoff4() => Threaded.Handoff("handoff4", 4);
+    [UnmanagedCallersOnly(EntryPoint = "handoff5")] static void Handoff5() => Threaded.Handoff("handoff5", 5);
+    [UnmanagedCallersOnly(EntryPoint = "handoff6")] static void Handoff6() => Threaded.Handoff("handoff6", 6);
+    [UnmanagedCallersOnly(EntryPoint = "handoff7")] static void Handoff7() => Threaded.Handoff("handoff7", 7);
+    [UnmanagedCallersOnly(EntryPoint = "handoff8")] static void Handoff8() => Threaded.Handoff("handoff8", 8);
+    [UnmanagedCallersOnly(EntryPoint = "lock1")] static void Lock1() => Threaded.Lock("lock1", 1);
+    [UnmanagedCallersOnly(EntryPoint = "lock2")] static void Lock2() => Threaded.Lock("lock2", 2);
+    [UnmanagedCallersOnly(EntryPoint = "lock4")] static void Lock4() => Threaded.Lock("lock4", 4);
+    [UnmanagedCallersOnly(EntryPoint = "lock8")] static void Lock8() => Threaded.Lock("lock8", 8);
 }

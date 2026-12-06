@@ -30,6 +30,9 @@ namespace Il2Wasm.IL.Lower;
 public sealed partial class IlCompiler
 {
     public static bool NoThreads = Environment.GetEnvironmentVariable("IL2WASM_NO_THREADS") == "1";
+    /// <summary>A module that runs no thread declares unshared memory (IL2WASM_UNSHARED_MEMORY=1; off by default until the hosts read
+    /// the module's memory flag, lead DECISION coord/shift-3-counts 21:45).</summary>
+    internal static bool UnsharedMemory = Environment.GetEnvironmentVariable("IL2WASM_UNSHARED_MEMORY") == "1";
     static readonly bool s_traceThreads = Environment.GetEnvironmentVariable("IL2WASM_IL_THREADS_TRACE") == "1";
     /// <summary>This compile is the threaded build.</summary>
     internal static bool ThreadBuild => Ir.Constants.Threads;
@@ -184,6 +187,8 @@ public sealed partial class IlCompiler
     void CheckThreadsSeen()
     {
         if (Solution != null && Solution.Threaded && !ThreadBuild) throw new ThreadsSeen();
+        // (piece counts' fact for IThreadFacts.CountWithoutLoop, read by the solve's other users through Memory/Threads.cs)
+        if (ThreadBuild && Solution != null) Il2Wasm.IL.Memory.ThreadEscape.CountWithoutLoopHook = CountWithoutLoopAt;
     }
 
     /// <summary>A runtime method of Il2Wasm.Runtime by its type and name.</summary>
@@ -326,6 +331,8 @@ public sealed partial class IlCompiler
             case "Rt.RuntimeUnlock": e.Call(LockExit); return true;
             case "Rt.RuntimeLockHeld": e.I32Addr(LockOwner); e.Load(WOp.I32AtomicLoad); e.GGet(ThreadIdGlobal); e.Op(WOp.I32Eq); return true;
             case "Rt.RefLock": e.Call(RefLockFn); return true;
+            // (GroupLocks' store region takes a place's word itself: the same hash and table as rt.ref_lock's)
+            case "Rt.PlaceLockWord": EmitPlaceWord(e); return true;
             case "Rt.RefUnlock": e.Call(RefUnlockFn); return true;
             case "Rt.BulkEnter": e.Call(BulkEnterFn); return true;
             case "Rt.BulkExit": e.Call(BulkExitFn); return true;
@@ -349,10 +356,16 @@ public sealed partial class IlCompiler
     IAddress LockOwner => NamedStatic("rt.lock.owner", 4, 4);
     IAddress LockDepth => NamedStatic("rt.lock.depth", 4, 4);
     IAddress LockWaiters => NamedStatic("rt.lock.waiters", 4, 4);
-    /// <summary>The places' locks: one of 64 words by the place's address, each on a line of its own
-    /// (Rt.PlaceLockWord's table).</summary>
-    const int RefLockBytes = 64 * 64;
+    /// <summary>The places' locks (SHIFT-3.md 2.4.4): a table of lines (1024; IL2WASM_PLACE_LOCKS=n, a power of two, for
+    /// measurement: 64 is the old table), a lock word on each line of its own, found by a multiplicative hash of the place's
+    /// address (the top bits of addr * 0x9E3779B1), so an object's neighbouring fields and addresses 256 bytes apart do not
+    /// share one. A word is 0 free, 1 held, 2 held with a thread asleep on it (the holder notifies one at its unlock).</summary>
+    static readonly int s_placeLines = int.TryParse(Environment.GetEnvironmentVariable("IL2WASM_PLACE_LOCKS"), out int pl) && pl >= 1 && (pl & (pl - 1)) == 0 ? pl : 1024;
+    static readonly int s_placeBits = System.Numerics.BitOperations.Log2((uint)s_placeLines);
+    static readonly int RefLockBytes = s_placeLines * 64;
     IAddress RefLocks => NamedStatic("rt.ref.locks", RefLockBytes, 64);
+    /// <summary>A place lock's spins before it sleeps on the word (SHIFT-3.md 2.4.4: 128).</summary>
+    const int PlaceSpins = 128;
 
     WasmFunction? _lockEnter, _lockExit, _refLock, _refUnlock, _bulkEnter, _bulkExit, _loadRetain, _storeRef;
 
@@ -412,17 +425,63 @@ public sealed partial class IlCompiler
         }
     }
 
-    /// <summary>(place address) -> its lock's word, taken (a spin: held for a few instructions, never across a call
-    /// into the program).</summary>
-    void EmitRefLock(Emitter e, int addrLocal, int lockLocal)
+    /// <summary>(address on the stack) -> the address of its place's lock word (the hash of RefLocks).</summary>
+    void EmitPlaceWord(Emitter e)
     {
-        e.I32Addr(RefLocks); e.Get(addrLocal); e.I32(2); e.Op(WOp.I32ShrU); e.I32(63); e.Op(WOp.I32And); e.I32(6); e.Op(WOp.I32Shl); e.Op(WOp.I32Add); e.Set(lockLocal);
-        var brk = e.Block(); var top = e.Loop();
-        e.Get(lockLocal); e.I32(0); e.I32(1); e.Load(WOp.I32AtomicRmwCmpxchg); e.Op(WOp.I32Eqz); e.BrIf(brk);
-        e.Br(top); e.End(); e.End();
+        if (s_placeLines == 1) { e.Op(WOp.Drop); e.I32Addr(RefLocks); return; }
+        e.I32(unchecked((int)0x9E3779B1u)); e.Op(WOp.I32Mul); e.I32(32 - s_placeBits); e.Op(WOp.I32ShrU); e.I32(6); e.Op(WOp.I32Shl);
+        e.I32Addr(RefLocks); e.Op(WOp.I32Add);
     }
 
-    static void EmitRefUnlock(Emitter e, int lockLocal) { e.Get(lockLocal); e.I32(0); e.Store(WOp.I32AtomicStore); }
+    /// <summary>(place address) -> its lock's word, taken: one compare-and-swap, and on a held word rt.place_lock_wait
+    /// (held for a few instructions, never across a call into the program).</summary>
+    void EmitRefLock(Emitter e, int addrLocal, int lockLocal)
+    {
+        e.Get(addrLocal); EmitPlaceWord(e); e.Set(lockLocal);
+        e.Get(lockLocal); e.I32(0); e.I32(1); e.Load(WOp.I32AtomicRmwCmpxchg);
+        e.If(); e.Get(lockLocal); e.Call(PlaceLockWaitFn); e.End();
+    }
+
+    /// <summary>The lock word given back: exchanged for 0, and one sleeper woken when it said 2.</summary>
+    void EmitRefUnlock(Emitter e, int lockLocal)
+    {
+        e.Get(lockLocal); e.I32(0); e.Load(WOp.I32AtomicRmwXchg); e.I32(2); e.Op(WOp.I32Eq);
+        e.If(); e.Get(lockLocal); e.I32(1); e.Load(WOp.MemoryAtomicNotify); e.Op(WOp.Drop); e.End();
+    }
+
+    WasmFunction? _placeLockWait;
+    /// <summary>(lock word) a held place lock taken: PlaceSpins reads for it to be free, then (a worker) the word set to 2 and
+    /// a sleep on it until the holder's unlock wakes this thread, as a futex mutex (Drepper's third). The main thread spins
+    /// on (it may not block in a browser). The sleep is bounded (a millisecond) because a store's region (GroupLocks'
+    /// RegionExit) gives the word back by a plain store of 0, which wakes nobody.</summary>
+    WasmFunction PlaceLockWaitFn
+    {
+        get
+        {
+            if (_placeLockWait != null) return _placeLockWait;
+            _placeLockWait = Module.AddFunction("rt.place_lock_wait", new FuncType([ValType.I32], []));
+            var e = new Emitter(_placeLockWait);
+            int n = e.AddLocal(ValType.I32);
+            var got = e.Block();
+            {
+                var spin = e.Loop();
+                e.Get(0); e.Load(WOp.I32AtomicLoad); e.Op(WOp.I32Eqz);
+                e.If(); e.Get(0); e.I32(0); e.I32(1); e.Load(WOp.I32AtomicRmwCmpxchg); e.Op(WOp.I32Eqz); e.BrIf(got); e.End();
+                e.Get(n); e.I32(1); e.Op(WOp.I32Add); e.Tee(n); e.I32(PlaceSpins); e.Op(WOp.I32LtS); e.BrIf(spin);
+                e.GGet(ThreadIdGlobal); e.I32(1); e.Op(WOp.I32Eq); e.BrIf(spin);
+                e.End();
+            }
+            {
+                var sleep = e.Loop();
+                e.Get(0); e.I32(2); e.Load(WOp.I32AtomicRmwXchg); e.Op(WOp.I32Eqz); e.BrIf(got);
+                e.Get(0); e.I32(2); e.I64(1000000); e.Load(WOp.MemoryAtomicWait32); e.Op(WOp.Drop);
+                e.Br(sleep);
+                e.End();
+            }
+            e.End();
+            return _placeLockWait;
+        }
+    }
 
     WasmFunction RefLockFn
     {
@@ -462,7 +521,8 @@ public sealed partial class IlCompiler
             e.I32Addr(RefLocks); e.Tee(p); e.I32(RefLockBytes); e.Op(WOp.I32Add); e.Set(end);
             var done = e.Block(); var next = e.Loop();
             e.Get(p); e.Get(end); e.Op(WOp.I32GeU); e.BrIf(done);
-            { var got = e.Block(); var spin = e.Loop(); e.Get(p); e.I32(0); e.I32(1); e.Load(WOp.I32AtomicRmwCmpxchg); e.Op(WOp.I32Eqz); e.BrIf(got); e.Br(spin); e.End(); e.End(); }
+            e.Get(p); e.I32(0); e.I32(1); e.Load(WOp.I32AtomicRmwCmpxchg);
+            e.If(); e.Get(p); e.Call(PlaceLockWaitFn); e.End();
             e.Get(p); e.I32(64); e.Op(WOp.I32Add); e.Set(p);
             e.Br(next); e.End(); e.End();
             return _bulkEnter;
@@ -480,7 +540,7 @@ public sealed partial class IlCompiler
             e.I32Addr(RefLocks); e.Tee(p); e.I32(RefLockBytes); e.Op(WOp.I32Add); e.Set(end);
             var done = e.Block(); var next = e.Loop();
             e.Get(p); e.Get(end); e.Op(WOp.I32GeU); e.BrIf(done);
-            e.Get(p); e.I32(0); e.Store(WOp.I32AtomicStore);
+            EmitRefUnlock(e, p);
             e.Get(p); e.I32(64); e.Op(WOp.I32Add); e.Set(p);
             e.Br(next); e.End(); e.End();
             e.Call(LockExit);
@@ -707,7 +767,12 @@ public sealed partial class IlCompiler
     /// <summary>Finish's end, the threaded build: the worker's start and the parking exports (SPEC 7.2).</summary>
     void EmitThreadEntry()
     {
-        if (!ThreadBuild) return;
+        // (a module that runs no thread, IL2WASM_NO_THREADS or the build without threads: unshared memory, so a host
+        // needs no cross-origin isolation and Web APIs take views instead of copies. Its Atomic.Wait32 is lowered to
+        // "timed out" (IlCompiler.TryIntrinsic) and EventLoop.Wait32 sleeps through the host, so no memory.atomic.wait,
+        // which traps on unshared memory, runs; the other atomic instructions are valid on it. Lead DECISION 21:45: behind
+        // IL2WASM_UNSHARED_MEMORY=1 until every host reads the module's memory flag, then on by default)
+        if (!ThreadBuild) { if (UnsharedMemory) Module.MemoryShared = false; return; }
         void Export(string name, string method)
         {
             var target = FunctionFor(CoreMethod("Il2Wasm.Runtime", "Threads", method));
@@ -754,7 +819,7 @@ public sealed partial class IlCompiler
     /// thread statics.</summary>
     void EmitThreadsLate()
     {
-        if (!ThreadBuild) return;
+        if (!ThreadBuild) { CheckNoWaits(); return; }
         AtomicCounts();
         if (_releaseThreadStatics != null)
         {
@@ -779,6 +844,22 @@ public sealed partial class IlCompiler
             }
             // (the blocks a thread made for made instances of shared canonical code, DynTypes.ReleaseThreadBlocks)
             if (_releaseDynThread != null) e.Call(_releaseDynThread);
+        }
+    }
+
+    /// <summary>A module with unshared memory runs no memory.atomic.wait (it traps there): the build without threads lowers
+    /// Atomic.Wait32 to "timed out" and its event loop sleeps through the host. Checked here, at the end of generation, so a
+    /// later change that brings one in fails the compile instead of a page. (il2wasm.safepoint, made for the state exports,
+    /// waits only while a park is requested, which a module with no worker never waits for: host/state.mjs's park.)</summary>
+    void CheckNoWaits()
+    {
+        if (Module.MemoryShared) return;
+        foreach (var f in Module.Functions)
+        {
+            if (f.IsImport || f.Name == "il2wasm.safepoint") continue;
+            foreach (var ins in f.Body)
+                if (ins.Op is WOp.MemoryAtomicWait32 or WOp.MemoryAtomicWait64)
+                    throw new InvalidOperationException($"memory.atomic.wait in {f.Name} of a module with unshared memory (IL2WASM_UNSHARED_MEMORY): it would trap");
         }
     }
 
@@ -816,6 +897,8 @@ public sealed partial class IlCompiler
         // member's first and last outside references still under its group's lock, which other members' threads share)
         // (a body with no loop, as the unthreaded build's rt.retain and rt.release are, so that V8 inlines it into the caller;
         // what is not a plain count goes to the loops, as before. IL2WASM_NO_STRAIGHT_PLAIN=1: the loop bodies)
+        if (_retainAdd != null) EmitRetainAdd(_retainAdd);
+        if (_releaseSub != null) EmitReleaseSub(_releaseSub);
         if (_retainPlain != null)
         {
             if (s_noStraightPlain) EmitRetain(_retainPlain, false, retainSlow);
@@ -1044,6 +1127,82 @@ public sealed partial class IlCompiler
         e.End();
     }
 
+    WasmFunction? _retainAdd, _releaseSub;
+    /// <summary>The loop-free atomic counts (SHIFT-3.md 2.4.2) of objects that are never a group's member or a part
+    /// (FunctionLowering.CountWithoutLoop): named as counts (Rc.IsRetain/IsRelease read "count Retain "/"count Release ") so
+    /// the module's count passes treat them as rt.retain and rt.release.</summary>
+    internal WasmFunction RetainAdd => _retainAdd ??= Module.AddFunction("count Retain loop-free", new FuncType([ValType.I32], [ValType.I32]));
+    internal WasmFunction ReleaseSub => _releaseSub ??= Module.AddFunction("count Release loop-free", new FuncType([ValType.I32], []));
+
+    /// <summary>IThreadFacts.CountWithoutLoop (SHIFT-3.md 2.4.2; Memory/Threads.cs asks through ThreadEscape.CountWithoutLoopHook,
+    /// set after each round's solve): the value's exact types when the type sets know them, else its static type's cone,
+    /// hold no cycle-capable, part or part-list type.</summary>
+    internal bool CountWithoutLoopAt(MethodDesc m, Il2Wasm.IL.Ir.Node v)
+    {
+        // (an empty set is no evidence, t649's lesson: a shared canonical method's values have none; then the static type's cone)
+        if (Solution?.ExactTypes(m, v) is { } exact && exact.Any())
+        {
+            foreach (var t in exact) if (!CountsWithoutLoop(t)) return false;
+            return true;
+        }
+        return v.Type is { } st && ConeCountsWithoutLoop(st);
+    }
+
+    /// <summary>An object of this exact type is never a cycle group's member, a part or a part list: its count word is a
+    /// positive count, 0 or -1 only.</summary>
+    internal bool CountsWithoutLoop(TypeDesc t)
+    {
+        if (_loopFree.TryGetValue(t, out bool r)) return r;
+        r = !SharedForm(t) && Groups.SccOf(t) == 0 && !Groups.CycleTypes.Contains(t) && !Groups.PartTypes.Any(p => p.Type == t) && !Groups.PartListTypes.Any(p => p.ListType == t);
+        return _loopFree[t] = r;
+    }
+    readonly Dictionary<TypeDesc, bool> _loopFree = new();
+
+    /// <summary>No cycle-capable or part type is a value of this static type (unknown exact types: the cone).</summary>
+    internal bool ConeCountsWithoutLoop(TypeDesc st)
+    {
+        if (_coneLoopFree.TryGetValue(st, out bool r)) return r;
+        r = !SharedForm(st) && !Groups.CycleTypes.Any(c => c.CanCastTo(st)) && !Groups.PartTypes.Any(p => p.Type.CanCastTo(st)) && !Groups.PartListTypes.Any(p => p.ListType.CanCastTo(st));
+        return _coneLoopFree[st] = r;
+    }
+    readonly Dictionary<TypeDesc, bool> _coneLoopFree = new();
+
+    /// <summary>A type of shared generic code (a canonical form, __Canon or the universal canon in it): the objects a value of it
+    /// holds at run time are of the instances made for it (by the program, reflection or MakeGenericType), whose counts the
+    /// group sets name by their own types, not by the shared form; so it is never taken for one that counts without a loop.</summary>
+    static bool SharedForm(TypeDesc t) => t.IsCanonicalSubtype(CanonicalFormKind.Any);
+
+    /// <summary>rt.retain_add: a positive count plus one by one atomic add; null, 0 (dead) and -1 (immortal) left. A positive
+    /// count cannot fall to 0 between the read and the add: the caller holds one of its references.</summary>
+    void EmitRetainAdd(WasmFunction f)
+    {
+        var e = new Emitter(f);
+        int r = e.AddLocal(ValType.I32);
+        WatchEvent(e, 1);
+        CheckedCount(e, false);
+        e.Get(0); e.If();
+        e.Get(0); e.Load(WOp.I32AtomicLoad); e.Tee(r); e.I32(0); e.Op(WOp.I32GtS);
+        e.If(); e.Get(0); e.I32(1); e.Load(WOp.I32AtomicRmwAdd); e.Op(WOp.Drop); e.End();
+        e.End();
+        e.Get(0);
+    }
+
+    /// <summary>rt.release_sub: a positive count less one by one atomic sub, the object destroyed by the release that took
+    /// it from 1; null, 0 and -1 left.</summary>
+    void EmitReleaseSub(WasmFunction f)
+    {
+        var e = new Emitter(f);
+        WatchEvent(e, 2);
+        CheckedCount(e, true);
+        e.Get(0); e.If();
+        e.Get(0); e.Load(WOp.I32AtomicLoad); e.I32(0); e.Op(WOp.I32GtS);
+        e.If();
+        e.Get(0); e.I32(1); e.Load(WOp.I32AtomicRmwSub); e.I32(1); e.Op(WOp.I32Eq);
+        e.If(); e.Get(0); e.Call(Rt.Destroy); e.End();
+        e.End();
+        e.End();
+    }
+
     WasmFunction? _retainPlain, _releasePlain;
     /// <summary>rt.retain_plain and rt.release_plain: the counts of objects no other thread can reach (the threaded
     /// build; Memory/Threads.cs); bodies written with rt.retain's (AtomicCounts).</summary>
@@ -1053,10 +1212,10 @@ public sealed partial class IlCompiler
     /// <summary>The release of what a slot holds (its type set, or its declared type's cone): rt.release_plain where no
     /// object of those types can be reached by another thread, else rt.release (always rt.release without threads).</summary>
     internal WasmFunction ReleaseOfHeldField(FieldDesc f) =>
-        ThreadBuild && Solution is { } sol && !sol.ThreadEscape.MayShareField(f, f.FieldType) ? ReleasePlain : Rt.Release;
+        ThreadBuild && Solution is { } sol && !sol.ThreadEscape.MayShareField(f, f.FieldType, counts: true) ? ReleasePlain : Rt.Release;
 
     internal WasmFunction ReleaseOfHeldElements(TypeDesc elementType) =>
-        ThreadBuild && Solution is { } sol && !sol.ThreadEscape.MayShareElements(elementType, false, elementType) ? ReleasePlain : Rt.Release;
+        ThreadBuild && Solution is { } sol && !sol.ThreadEscape.MayShareElements(elementType, false, elementType, counts: true) ? ReleasePlain : Rt.Release;
 
     /// <summary>Objects of this declared type may be reached by another thread.</summary>
     internal bool SharesType(TypeDesc? t) => ThreadBuild && (Solution is not { } sol || sol.ThreadEscape.MayShare(null, t));
@@ -1068,8 +1227,8 @@ public sealed partial class IlCompiler
         if (Solution is not { } sol) return true;
         return site.Op switch
         {
-            Il2Wasm.IL.Ir.Opc.StFld or Il2Wasm.IL.Ir.Opc.StSFld when site.X is FieldDesc f => sol.ThreadEscape.MayShareField(f, t),
-            Il2Wasm.IL.Ir.Opc.StElem when site.A[0].Type is ArrayType at => sol.ThreadEscape.MayShareElements(at.ElementType, true, t),
+            Il2Wasm.IL.Ir.Opc.StFld or Il2Wasm.IL.Ir.Opc.StSFld when site.X is FieldDesc f => sol.ThreadEscape.MayShareField(f, t, counts: true),
+            Il2Wasm.IL.Ir.Opc.StElem when site.A[0].Type is ArrayType at => sol.ThreadEscape.MayShareElements(at.ElementType, true, t, counts: true),
             _ => sol.ThreadEscape.MayShare(null, t),
         };
     }

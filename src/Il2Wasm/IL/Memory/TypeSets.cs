@@ -718,7 +718,7 @@ public sealed partial class ProgramSolution
         if (t == null || t.IsObject || t.IsPointer || t.IsByRef || t.IsGenericParameter) return null;
         if (t.IsValueType) t = t.IsNullable ? t.Instantiation[0] : t;
         if (_coneSets.TryGetValue(t, out var r)) return r;
-        var cone = t.IsValueType ? (Exact(t) is { } e ? e.Items.ToArray() : []) : ConeIds(t);
+        var cone = t.IsValueType ? (Exact(t) is { } e ? e.Items.ToArray() : []) : UnknownConeIds(t);
         r = cone.Length > (_tokMode ? s_tokCap : s_cap) ? null : Pool.Of(cone);
         _coneSets[t] = r;
         return r;
@@ -1336,7 +1336,7 @@ public sealed partial class ProgramSolution
     /// token has no slots of its own).</summary>
     internal bool TokSlotHolds(int tok, MemKey k, out IdSet? set)
     {
-        set = null;
+        if (CloneSlotHolds(tok, k, out set)) return true;
         if (s_siteHeap <= 0 || !SiteTokensSolved || !SiteKeyWorthy(k)) return false;
         using var _ = new TokScope(this);
         if (_ts is not { } st || tok < _tokN || !SitePrecise(Pool.Of(tok))) return false;
@@ -1525,7 +1525,7 @@ public sealed partial class ProgramSolution
                 return fieldRead;
             }
             case Opc.LdSFld when n.X is FieldDesc sf: return ReadKey(st, FKey(sf), n.Type, m);
-            case Opc.LdElem when n.A.Length > 0 && n.A[0].Type is ArrayType at: return ReadSite(st, MemKey.Elem(at.ElementType), n.A[0], of, m) is { } er ? Filter(er.Value, n.Type) : ReadKey(st, MemKey.Elem(at.ElementType), n.Type, m);
+            case Opc.LdElem when n.A.Length > 0 && n.A[0].Type is ArrayType at: return CloneRead(st, MemKey.Elem(at.ElementType), n.A[0], of, m) is { } cer ? Filter(cer.Value, n.Type) : ReadSite(st, MemKey.Elem(at.ElementType), n.A[0], of, m) is { } er ? Filter(er.Value, n.Type) : ReadKey(st, MemKey.Elem(at.ElementType), n.Type, m);
             case Opc.LdInd or Opc.LdObj when n.A.Length > 0: return ReadThrough(m, n.A[0], n.Type, st, addrs);
             // (a string.FastAllocateString call in the token solve: its site's token)
             case Opc.Call when _tokMode && SiteToken(m, n) is int st0 && n.X is MethodDesc sfa && IsTakeOfNewString(n): return Pool.Of(st0);
@@ -1795,6 +1795,7 @@ public sealed partial class ProgramSolution
                 else WriteSite(st, k, -1, val, enqueue);
                 return;
             }
+            if (CloneStore(st, m, n, k, v, recv, of, enqueue)) return;
             Write(st, new Var(VarKind.Key, null, 0, k), of(v), enqueue);
         }
         if (!s_noFieldEscapes)
@@ -1830,12 +1831,13 @@ public sealed partial class ProgramSolution
             {
                 var target = _host.ConstructorTarget(ctor);
                 // (string's constructors are static methods: the arguments shift down)
-                if (target != ctor) Args(target, n, 0, null);
+                if (target != ctor) { Args(target, n, 0, null); CloneCall(st, m, n, of, enqueue); }
                 else { Args(target, n, 1, _tokMode && SiteToken(m, n) is int nt1 ? Pool.Of(nt1) : Exact(ctor.OwningType)); WriteCtorInits(st, m, n, ctor, of, enqueue); }
                 break;
             }
             case Opc.Call when n.X is MethodDesc cm:
             {
+                CloneCall(st, m, n, of, enqueue);
                 // (Interlocked.Exchange/CompareExchange, Volatile.Write of a reference: the value goes into the slot; the
                 // callee's own IL works on raw addresses, and the slot's readers see the value from here)
                 if (RefSlotApi(cm) is "exchange" or "write" && n.A.Length > 1 && IsRef(n.A[0])) { WriteThrough(m, n.A[0], n.A[1], st, addrs, of, enqueue); break; }

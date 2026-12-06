@@ -4,7 +4,11 @@
 //   pchurnN, ptreeN  N threads, each with a Worker of its own made on that thread (Work.cs): scaling of private work
 //   sharedN          the main thread posts 64 work items a frame into a queue, N workers take them, work, and put
 //                    results into a second queue the main thread empties: objects made on one thread, freed on another
+//   handoffN         the same items and results through two ConcurrentQueues, no lock: N workers spin on the queue and
+//                    the main thread helps with the items while it waits for the results (N + 1 busy threads)
+//   lockN            N threads, each doing its frames of inserts, lookups and removals on one Dictionary under a lock
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 static class Threaded
@@ -108,7 +112,7 @@ static class Threaded
                 for (int f = 0; f < 700; f++)
                 {
                     long a = Report.Now();
-                    for (int k = 0; k < 400000; k++) { x = x * 1664525u + 1013904223u; sum += x >> 24; }
+                    sum += SpinFrame(ref x);
                     if (f >= 100) mine[f - 100] = Report.Now() - a;
                 }
                 checks[id] = sum;
@@ -119,6 +123,16 @@ static class Threaded
         long check = 0;
         for (int i = 0; i < n; i++) { threads[i].Join(); check += checks[i]; }
         Report.Print(scene, times, check, Report.Now() - t0);
+    }
+
+    // (one frame's arithmetic, a call of its own: the engine's optimized code takes over at a call, so a loop entered
+    // once per thread would keep whichever tier it started in, and spinN would measure the tier, not the machine)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static long SpinFrame(ref uint x)
+    {
+        long sum = 0;
+        for (int k = 0; k < 400000; k++) { x = x * 1664525u + 1013904223u; sum += x >> 24; }
+        return sum;
     }
 
     public static void Shared(string scene, int n)
@@ -150,5 +164,53 @@ static class Threaded
         for (int i = 0; i < n; i++) Jobs.In.Put(new Job { Id = -1 });
         for (int i = 0; i < n; i++) threads[i].Join();
         Report.Print(scene, new[] { times }, check, wall);
+    }
+
+    public static void Handoff(string scene, int n)
+    {
+        var threads = new Thread[n];
+        for (int i = 0; i < n; i++)
+        {
+            threads[i] = new Thread(() =>
+            {
+                while (true)
+                {
+                    if (Jobs.HWork(out bool stop)) continue;
+                    if (stop) break;
+                    Thread.Yield();
+                }
+            });
+            threads[i].Start();
+        }
+        long t0 = Report.Now(), check = 0;
+        var times = new long[Single.Frames];
+        for (int f = 0; f < Single.Warm + Single.Frames; f++)
+        {
+            long a = Report.Now();
+            Jobs.HPost(f);
+            check += Jobs.HCollect();
+            if (f >= Single.Warm) times[f - Single.Warm] = Report.Now() - a;
+        }
+        long wall = Report.Now() - t0;
+        for (int i = 0; i < n; i++) Jobs.HIn.Enqueue(new Job { Id = -1 });
+        for (int i = 0; i < n; i++) threads[i].Join();
+        Report.Print(scene, new[] { times }, check, wall);
+    }
+
+    public static void Lock(string scene, int n)
+    {
+        var times = new long[n][];
+        var checks = new long[n];
+        var threads = new Thread[n];
+        long t0 = Report.Now();
+        for (int i = 0; i < n; i++)
+        {
+            int id = i;
+            threads[i] = new Thread(() => { checks[id] = LockWork.Run(id, Single.Warm, Single.Frames, out var mine); times[id] = mine; });
+            threads[i].Start();
+        }
+        long check = 0;
+        for (int i = 0; i < n; i++) { threads[i].Join(); check += checks[i]; }
+        Report.Print(scene, times, check + LockWork.Map.Count, Report.Now() - t0);
     }
 }

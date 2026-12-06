@@ -9,18 +9,26 @@
 //   shared   64 work items a frame made on the main thread, handed to N workers through a queue under a lock, their
 //            results handed back through another (objects made on one thread and freed on another), against the main
 //            thread doing the items itself in the programs without threads
+//   handoff  the shared scene's items and results through two ConcurrentQueues, no lock (handoffN: N workers that
+//            spin on the queue, and the main thread helps while it waits, so N + 1 busy threads)
+//   lock     N threads (1, 2, 4, 8), each doing frames of inserts, lookups and removals on one Dictionary under a lock
+//            (lockN), against one such thread in the programs without threads
 //   parts    the churn's and the tree's parts each timed by itself, on a worker and without threads
+// Beside every scene with threads: spinN (N threads of arithmetic alone, N the scene's busy threads: what the machine
+// itself gives N threads) and shift 3's target "worst <= spinN worst + 1 ms" (docs/design/SHIFT-3.md section 5). N is
+// capped at the machine's cores unless --oversubscribe: above them, frames measure the OS's time slice.
 // NativeAOT-LLVM's WebAssembly with threads does not link with the packages on this machine (its runtime libraries
 // are built without atomics: wasm-ld refuses --shared-memory), so that side is its program without threads; say
 // --aot-threads to try the build again (tools/frames-threads-naot-wasm, -p:Threads=true).
 // Per scene: median, p99, p99.9 and worst frame, the wall time of the measured part and peak memory, each the lowest
 // over the runs.
-//   node tools/frames-threads.mjs [--runs N] [--no-build] [--no-aot] [--rebuild-aot] [--aot-threads] [--js-young MB] [--json file] [--fw dir] [group...]
-// groups: idle private shared parts (default: all). A compiler switch in the environment reaches il2wasm's builds.
+//   node tools/frames-threads.mjs [--runs N] [--no-build] [--no-aot] [--rebuild-aot] [--aot-threads] [--oversubscribe] [--js-young MB] [--json file] [--fw dir] [group...]
+// groups: idle private shared handoff lock parts (default: all). A compiler switch in the environment reaches il2wasm's builds.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, statSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { busy, cores, groupScenes, low, spinFlags, stats, target } from './frames-threads/scenes.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -30,8 +38,9 @@ const runs = +opt('--runs', 3);
 const young = opt('--js-young', '32');
 const nodeFlags = [`--min-semi-space-size=${+young}`, `--max-semi-space-size=${+young}`];
 const picked = args.filter((a, i) => !a.startsWith('--') && !valued.has(args[i - 1]));
-const groups = picked.length ? picked : ['idle', 'private', 'shared', 'parts'];
+const groups = picked.length ? picked : ['idle', 'private', 'shared', 'handoff', 'lock', 'parts'];
 const noAot = args.includes('--no-aot');
+const oversubscribe = args.includes('--oversubscribe');
 const out = join(root, 'tests', 'out', 'frames-threads');
 mkdirSync(out, { recursive: true });
 const src = join(root, 'tools', 'frames-threads'), frames = join(root, 'tools', 'frames', 'Frames.cs');
@@ -90,16 +99,9 @@ const withPlain = args.includes('--plain');
 if (withPlain) ilBuild([frames, join(src, 'Work.cs'), join(src, 'Threaded.cs'), join(src, 'WasmMainThreads.cs')], plain, { IL2WASM_EXPERIMENT_PLAIN_CORELIB: '1' });
 
 const peakJs = join(root, 'tools', 'bench-naot-wasm', 'peak.cjs');
-function stats(text, memory) {
-  const m = /^frames (\S+) (.*)$/m.exec(text);
-  if (!m) return null;
-  const t = m[2].split(',').map(Number).sort((a, b) => a - b);
-  const q = (p) => t[Math.min(t.length - 1, Math.floor(p * t.length))];
-  return { median: q(0.5), p99: q(0.99), p999: q(0.999), worst: t[t.length - 1], wall: +(/^wall \S+ (-?\d+)/m.exec(text)?.[1] ?? NaN), peak: memory, check: /^check \S+ (-?\d+)/m.exec(text)?.[1] };
-}
-const low = (a, b) => { if (!a) return { ...b }; for (const k of ['median', 'p99', 'p999', 'worst', 'wall', 'peak']) if (!(a[k] <= b[k])) a[k] = b[k]; return a; };
 function runWasm(module, scene) {
-  const w = spawnSync(process.execPath, [...nodeFlags, join(root, 'host', 'run.mjs'), module, scene], { encoding: 'utf8', env: { ...process.env, IL2WASM_PRINT_MEMORY: '1' }, maxBuffer: 1 << 27 });
+  const flags = scene.startsWith('spin') ? [...nodeFlags, ...spinFlags] : nodeFlags;
+  const w = spawnSync(process.execPath, [...flags, join(root, 'host', 'run.mjs'), module, scene], { encoding: 'utf8', env: { ...process.env, IL2WASM_PRINT_MEMORY: '1' }, maxBuffer: 1 << 27 });
   if (w.status !== 0) { console.error(w.stdout.slice(-1000), w.stderr.slice(-3000)); throw new Error(`il2wasm's module failed on ${scene}`); }
   return { text: w.stdout, memory: +(/memory: (\d+) pages/.exec(w.stderr)?.[1] ?? 0) * 65536 };
 }
@@ -113,15 +115,16 @@ const rows = [];
 // (idle_<scene>: the scene called by name; aidle_<scene>: handed over as an Action, the delegate type the workers of
 // other scenes invoke too)
 if (groups.includes('idle')) for (const s of ['churn', 'collections', 'strings', 'tree', 'bigdrop']) { rows.push({ scene: 'idle_' + s, base: s, group: 'idle' }); rows.push({ scene: 'aidle_' + s, base: s, group: 'idle' }); }
-if (groups.includes('private')) for (const k of ['pchurn', 'ptree']) for (const n of [1, 2, 4, 8]) rows.push({ scene: k + n, base: k + '0', group: 'private', n });
-if (groups.includes('shared')) for (const n of [1, 2, 4]) rows.push({ scene: 'shared' + n, base: 'shared0', group: 'shared', n });
+for (const group of ['private', 'shared', 'handoff', 'lock'])
+  if (groups.includes(group)) for (const scene of groupScenes(group, oversubscribe)) rows.push({ scene, base: scene.replace(/\d+$/, '0'), group, n: +/\d+$/.exec(scene)[0] });
 const res = {};
 const baseDone = {};
-// (N threads of arithmetic alone, spinN: what the machine itself gives N threads, beside the private scenes' scaling)
+// (N threads of arithmetic alone, spinN: what the machine itself gives N threads, beside every scene with N busy
+// threads and the private scenes' scaling)
 const spins = {};
-if (groups.includes('private'))
-  for (let i = 0; i < runs; i++)
-    for (const n of [1, 2, 4, 8]) { const t = runWasm(threads, 'spin' + n); spins[n] = low(spins[n], stats(t.text, t.memory)); }
+const spinNs = [...new Set([...rows.map((r) => busy(r.scene)), ...(groups.includes('private') ? [1] : [])])].sort((a, b) => a - b);
+for (let i = 0; i < runs; i++)
+  for (const n of spinNs) { const t = runWasm(threads, 'spin' + n); spins[n] = low(spins[n], stats(t.text, t.memory)); }
 for (let i = 0; i < runs; i++)
   for (const r of rows) {
     const e = res[r.scene] ??= { row: r };
@@ -141,8 +144,10 @@ for (let i = 0; i < runs; i++)
 const ms = (ns) => (ns / 1e6).toFixed(3).padStart(8);
 const mb = (b) => (b / 1048576).toFixed(1).padStart(6);
 const line = (name, side, s, ref) => console.log(`${name.padEnd(17)} ${side.padEnd(22)} ${ms(s.median)} ${ms(s.p99)} ${ms(s.p999)} ${ms(s.worst)} ${Number.isFinite(s.wall) ? (s.wall / 1e6).toFixed(0).padStart(8) : '       -'}  ${mb(s.peak)}${ref ? `   ${(s.median / ref.median).toFixed(2)}x median, ${(s.worst / ref.worst).toFixed(2)}x worst` : ''}`);
-let bad = 0;
-if (rows.length) console.log('scene             side                   median ms   p99 ms p99.9 ms worst ms  wall ms  peak MB   against NativeAOT without threads');
+let bad = 0, missed = 0, met = 0;
+if (oversubscribe) console.log(`--oversubscribe: scenes up to ${Math.max(0, ...rows.map((r) => busy(r.scene)))} busy threads on ${cores} cores`);
+else if (rows.length) console.log(`N capped at the ${cores} cores of this machine (--oversubscribe for more)`);
+if (rows.length) console.log('scene             side                   median ms   p99 ms p99.9 ms worst ms  wall ms  peak MB   against ' + (noAot ? 'il2wasm' : 'NativeAOT') + ' without threads');
 let lastBase = null;
 for (const r of rows) {
   const e = res[r.scene], b = res['=' + r.base];
@@ -155,8 +160,15 @@ for (const r of rows) {
   line(r.scene, 'il2wasm, threads', e.threads, b.aot ?? b.single);
   if (e.plain) line('', 'threads, CoreLib plain', e.plain, b.aot ?? b.single);
   if (e.aotThreads) line('', 'NativeAOT, threads', e.aotThreads, b.aot);
+  const spin = spins[busy(r.scene)];
+  if (spin) {
+    const t = target(r.scene, e.threads, spin);
+    if (t.ok === true) met++; else if (t.ok === false) missed++;
+    line('', `spin${busy(r.scene)}, the machine`, spin, null);
+    console.log(`${''.padEnd(17)} ${''.padEnd(22)} ${t.text}`);
+  }
   // (one world's checksum is the base's; N private worlds differ by their seeds: compared with NativeAOT's when it ran)
-  if (r.group !== 'private' || r.n === 1) { if (e.threads.check !== b.single.check) { bad++; console.log(`  CHECKSUM DIFFERS from the program without threads: ${e.threads.check} vs ${b.single.check}`); } }
+  if (r.group !== 'private' && r.group !== 'lock' || r.n === 1) { if (e.threads.check !== b.single.check) { bad++; console.log(`  CHECKSUM DIFFERS from the program without threads: ${e.threads.check} vs ${b.single.check}`); } }
   if (e.aotThreads && e.aotThreads.check !== e.threads.check) { bad++; console.log(`  CHECKSUM DIFFERS: ${e.aotThreads.check} vs ${e.threads.check}`); }
   if (r.group === 'private' && r.n > 1) {
     const one = res[r.scene.replace(/\d+$/, '1')].threads;
@@ -164,6 +176,8 @@ for (const r of rows) {
     console.log(`${''.padEnd(17)} ${`scaling, ${r.n} threads`.padEnd(22)} ${(r.n * one.wall / e.threads.wall).toFixed(2)}x the work of one thread in the same time (${r.n}.00x: each thread as fast as one alone${spin})`);
   }
 }
+if (met + missed) console.log(`frame target (worst <= spinN worst + 1 ms, N <= ${cores} cores): ${met} of ${met + missed} scenes met it${missed ? `, ${missed} missed` : ''}`);
+res.spins = spins;
 // the churn's parts
 if (groups.includes('parts')) {
   const part = (text) => { const m = /^parts \S+ make (\d+) pass (\d+) drop (\d+) check (-?\d+)/m.exec(text); return m ? { make: +m[1], pass: +m[2], drop: +m[3], check: m[4] } : null; };

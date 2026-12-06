@@ -12,4 +12,6 @@ static class WasmMainSingle
     [UnmanagedCallersOnly(EntryPoint = "parts0")] static void Parts0() => Parts.Run("parts0");
     [UnmanagedCallersOnly(EntryPoint = "tparts0")] static void TParts0() => TreeParts.Run("tparts0");
     [UnmanagedCallersOnly(EntryPoint = "shared0")] static void Shared() => Single.Shared("shared0");
+    [UnmanagedCallersOnly(EntryPoint = "handoff0")] static void Handoff0() => Single.Handoff("handoff0");
+    [UnmanagedCallersOnly(EntryPoint = "lock0")] static void Lock0() => Single.Lock("lock0");
 }

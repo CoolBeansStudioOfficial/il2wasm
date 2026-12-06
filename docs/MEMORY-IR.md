@@ -156,10 +156,15 @@ entries, each `Field(f)` or `Elem(T)` (Lobster's prefix rule, R3).
 
 ### 2.4 Per object: thread escape
 
-`ThreadEsc` is `Local < Published < Shared`. The implemented analysis (`Memory/Threads.cs`, `SiteTokens.cs`) answers
-only "may another thread reach this" and so uses `Local` and `Shared`: by constructed type, by allocation-site token in a
-threaded build (6.3), and per field key and static. `Published` (an object handed to exactly one other thread with a
-move) is in the enum and is not produced.
+`ThreadClass` is `Local < Sendable < Shared`, per allocation-site token (`Memory/Threads.cs`, `Memory/Handoff.cs`,
+docs/design/SHIFT-3.md 2.1). **Local** objects are reached by one thread only. A **Sendable** object is reached by more
+than one thread, but at every moment by one: it moves between threads only through handoff keys (6.4), where every load
+is a take and every store is a put of a unique value. **Shared** objects may be reached by two threads at once. The
+answer is by token in a threaded build (6.3), per field key and static, and by constructed type where no token set
+exists. `IThreadFacts` (`OfNode`, `OfContainersOf`, `OfElementsContainer`, `TokensOf`, `OfToken`, `HandoffAt`,
+`MonitorLocal`) gives the classes. The older booleans (`MayShareNode`, `MayShareField`, `MayShareElements`,
+`KeyMayBeShared`) are `!= Local`: until the lowering of Sendable lands (piece counts), a Sendable object is lowered as a
+Shared one. `IL2WASM_NO_HANDOFF=1`: no Sendable, the classes as before shift 3.
 
 ### 2.5 Groups and owner chains
 
@@ -651,32 +656,59 @@ no thread code is emitted. `IL2WASM_NO_THREAD_ESCAPE=1`: every object may be sha
 ### 6.3 Precision: allocation-site tokens
 
 The type-level answer is refined in a threaded build by a second solve of the type sets over **tokens**
-(`Memory/SiteTokens.cs`): a constructed type's own index stands for the objects of that type the IR makes no site of, and
-every allocation site of the IR (`NewObj`, `NewArr`, `Box`, a literal string by value) has a token of its own. The closure
-of the thread escape runs over tokens, so an object a worker reaches shares its own site's token, not every object of its
-type. Lowering asks per node (`MayShareNode`), per field and per element key. More than `IL2WASM_SITE_TOKEN_MAX` sites
-(default 60000) and the solve is not made. `IL2WASM_NO_SITE_TOKENS=1`, `IL2WASM_SITE_TOKEN_CAP` (the token
-sets' cap, default 1024), `IL2WASM_SITE_TOKENS_TRACE=1`.
+(`Memory/SiteTokens.cs`). A constructed type's own index stands for the objects of that type the IR makes no site of.
+Every allocation site of the IR (`NewObj`, `NewArr`, `Box`, a literal string by value) has a token of its own. The
+closure of the thread escape runs over tokens, so an object a worker reaches shares its own site's token, not every
+object of its type. Lowering asks per node (`MayShareNode`), per field and per element key. More than
+`IL2WASM_SITE_TOKEN_MAX` sites (default 60000) and the solve is not made. Switches: `IL2WASM_NO_SITE_TOKENS=1`,
+`IL2WASM_SITE_TOKEN_CAP` (the token sets' cap, default 1024), `IL2WASM_SITE_TOKENS_TRACE=1`.
 
-What it does not separate: a field is one key for every object of its type; a helper's allocation (`new T[]` in
-`List.Grow`, `FastAllocateString`) is one token for every caller, because the solve is context-insensitive; a Top source
-(an external parameter, an intrinsic) is the cone, which holds every shared token of the type. Constructors have one
-`this` and one argument per parameter for all callers, so what any caller stores in a shared exception's field is shared.
-Pass-through summaries (`TypeSets.cs`: a call's result is the arguments for the parameters the method returns, plus its
-own returns) reduce this.
+**Clone tokens at fresh-result calls** (`Memory/CloneTokens.cs`, SHIFT-3.md 2.2):
+- A direct call of a method whose result is a fresh array of references gets tokens of its own, renamed per call: roots
+  for the array, and members for the fresh objects its callee chain stores into it. So `List.Grow`'s array, or a helper
+  that builds strings, no longer has one token for every caller.
+- A read through receivers that are all roots, or length-0 arrays, reads only their contents plus the key's wild stores.
+- The cones that stand for unknown sets leave out the tracked tokens. An audit after the solve turns off a clone whose
+  token reaches an unknown set, an unknown parameter of a direct or virtual target, an address, the array model, or a
+  call the solve does not see into, and the solve runs again. Turned-off clones carry over to later rounds.
+- Empty arrays hold nothing for the thread closure.
+- Switches: `IL2WASM_NO_CLONE_TOKENS=1`, `IL2WASM_CLONE_TOKENS_TRACE=1|2`, `IL2WASM_CLONE_READ_TRACE=<method>`.
 
-### 6.4 `Published`
+**No evidence is not Local.** An empty token set for a reference that code computes means the solve saw no value reach
+it, as with a method that only reflection or a dispatch the solve cannot follow calls (t649). It falls back to the
+type-level answer, and an empty exact-type set falls back to the declared type's cone (`LdNull` stays Local). A
+declared type of shared canonical code (`__Canon`, `List<__Canon>`) filters no token.
 
-Not implemented (2.4).
+What it still does not separate: a field is one key for every object of its type. A helper whose result is not a fresh
+array is one token for every caller, because the solve is context-insensitive. A Top source (an external parameter, an
+intrinsic) is the cone. Constructors have one `this` and one argument per parameter for all callers.
+
+### 6.4 Sendable and handoff keys (`Memory/Handoff.cs`)
+
+The handoff proof (SHIFT-3.md 2.3, its trust boundary in docs/TRUST-BOUNDARY.md) finds the **handoff keys**: fields
+and element keys where every load of the key is a take (the slot is cleared right after, `IOwnershipFacts.TakeAt`),
+every store is a put of a unique value (its last use, or a fresh result), and no address of a slot is taken and no late
+method touches it. An object reached by other threads only through handoff keys is Sendable.
+- `ProgramSolution.Freeze` builds the escape before lowering starts, when shift 2's Freeze runs first. Built lazily, the
+  proof treats bodies already lowered as opaque, which is sound: no key, nothing Sendable.
+- Inlined copies resolve to their origin (`InlineOriginHook`).
+- A weak or strong handle that another thread reads back (`Rt.Share`), or a kept address number, makes an object not
+  Sendable (t605).
+- Tests: t600–t609. Pending: the lowering of a take and a put as one `i32.atomic.rmw.xchg`, and plain counts for
+  Sendable objects (piece counts, behind `IL2WASM_HANDOFF_LOWERING=1` until it merges). A Sendable member of a cycle
+  group never gets plain counts.
 
 ### 6.5 Counts: plain or atomic, decided statically
 
 | Count site's operand | Emitted |
 |---|---|
-| the object cannot be reached by another thread, or the build has no threads | `rt.retain_plain` / `rt.release_plain` |
+| the object cannot be reached by another thread, or the build has no threads | the plain count, inline (`Wasm/RcFastPaths.cs`; `IL2WASM_NO_RC_FAST_PLAIN=1`: calls of `rt.retain_plain` / `rt.release_plain`) |
+| its only shared tokens are immortal literals (count word -1, which every plain path leaves alone) | the plain count (`MayShareNode`; `MayShareField`/`MayShareElements` with `counts: true` for a held value; `IL2WASM_NO_IMMORTAL_LITERALS=1`) |
 | it may be shared, not cycle-capable | the atomic count (a compare-and-swap loop) |
 | it may be shared, cycle-capable | the atomic count with `ArenaRetainSlow`/`ArenaReleaseSlow` (`GroupLocks.cs`) |
 
+The immortal-literal rule changes count decisions only: the slot holding the literal is still a shared slot for its
+loads and stores (t644).
 - There is no run-time mode bit and no shared bit.
 - **A build without threads emits no atomic instruction at all.** The verifier checks it (8.1).
 - **Shared slots.** A load that takes a count uses `rt.load_retain` and a store that releases the old value uses
@@ -692,12 +724,28 @@ Not implemented (2.4).
   everything it does is treated as shared: static accesses, `Interlocked` targets, counts (`FunctionLowering.LateMethod`;
   `IL2WASM_NO_LATE_SHARED=1`). The runtime's own statics are always shared.
 
-### 6.6 Lock elision and atomic accesses from the same fact
+### 6.6 Monitor, lock elision and atomic accesses
 
 An `Interlocked.*`, `Volatile.*` or `volatile.` access whose location cannot be reached by another thread (or which is a
-`[ThreadStatic]` slot) is lowered to the plain operation. Upstream's `Lock` and `Monitor` are `Interlocked` operations on
-fields of the lock object, so `lock (o)` on an unshared o becomes plain reads and writes of the same state words: .NET's
-exact semantics (reentrancy counts, `SynchronizationLockException`, `Monitor.IsEntered`), with no rule of its own.
+`[ThreadStatic]` slot) is lowered to the plain operation. Upstream's `Lock` is `Interlocked` operations on fields of the
+lock object, so `lock` on an unshared `Lock` becomes plain reads and writes of the same state words.
+
+**Monitor** (`Monitor.Mono.cs`, threaded build; SHIFT-3.md 2.4.1):
+- A lock-free table of 32-byte entries. Key and state change together by one 64-bit compare-and-swap. An uncontended
+  Enter or Exit is one compare-and-swap each, and a lookup of an existing key takes no lock. Inserts and takeovers of idle
+  entries go through one small lock. A full probe window chains a larger table, so no live entry moves.
+- A contended Enter spins, then queues a waiter record. Exit hands its turn to the first waiter only, and wakes it only
+  if it sleeps (`Boundary/Waits.cs`: per-waiter words). Pulse moves the longest waiter of Wait to the enter queue.
+- The owner is `FinalizerThread.MonitorOwner()` (6.9). A contended wait with no timeout calls `FinalizerThread.CheckBlock`.
+- Builds without threads, and `IL2WASM_OLD_MONITOR=1`, compile the old monitor under the runtime lock. Tests: t630–t639.
+
+**Lock elision** (`Lower/MonitorElision.cs`): Monitor asks `Rt.LocalLock(obj)` at each public entry, and lowering folds
+it per site through `IThreadFacts.MonitorLocal`. A site is elided only when every token of its argument is Local and
+every Monitor site whose argument holds one of those tokens holds only Local tokens, so the two tables never both hold
+one object. Today this elides nothing: every `Rt.LocalLock` locks a parameter of Monitor's own entries, whose token set
+is every locked object of the program. Elision per call site, through twins of the entries, is the follow-up
+(SHIFT-3.md 8). Tests: t648 (never elided beside a Shared object), t638 under `IL2WASM_EXPERIMENT_MONITOR_LOCAL=1`.
+Switches: `IL2WASM_NO_MONITOR_LOCAL=1`, `IL2WASM_MONITOR_LOCAL_WHY=1`.
 
 ### 6.7 Sharing of groups
 
@@ -933,7 +981,7 @@ amended to match.
 | Q7 | Scheduling-dependent free order for racy releases of shared objects is allowed; single-threaded and correctly synchronized programs stay deterministic. |
 | Q8 | The call rule's "further calls": an inlined call and a cheap intrinsic are not further calls; exceptional paths are; the rule covers `this` and structs with references (4.3). |
 | Q9 | Size decides specialization (deterministic); executed counts only tune the caps (4.4). |
-| Q10 | `Published` plain counts on a static hand-off proof are accepted in principle, verified by the checked build (not implemented, 2.4). |
+| Q10 | Plain counts for objects a static hand-off proof makes Sendable (formerly `Published`) are accepted in principle, verified by the checked build: the proof is implemented (6.4), its lowering is piece counts's (shift 3). |
 | Q11 | Persistent static graphs are never freed and their finalizers never run, as under .NET. |
 | Q12 | An exception that escapes an inline finalizer ends the instance (reported to the host), as it ends the process under .NET (6.9). |
 | Q13 | The finalizer context has its own `[ThreadStatic]` and `AsyncLocal` state (SPEC 4.4; 6.9). |

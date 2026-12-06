@@ -22,12 +22,16 @@ namespace Il2Wasm.IL.Memory;
 /// worker's error path and its own scenes). Sound by the ordinary solve's soundness: every flow it follows carries the tokens,
 /// and what it does not follow is Top.</para>
 /// <para>Bounded: more than IL2WASM_SITE_TOKEN_MAX sites (default 60000) and the solve is not made (the type-level analysis
-/// answers). IL2WASM_NO_SITE_TOKENS=1: not made. IL2WASM_SITE_TOKENS_TRACE=1 reports it.</para></summary>
+/// answers; one stderr line says so). IL2WASM_NO_SITE_TOKENS=1: not made. IL2WASM_SITE_TOKENS_TRACE=1 reports it. The cap is
+/// not raised for the self-compile (about 100k sites on work/shift-3): there the solve costs about twice the ordinary type
+/// sets per round (20.7 s against 9.7 s in round 1, 3.5 GB allocated, about 1 GB held through lowering), far past the 3%
+/// compile-time budget (coord/shift-3-counts, the site-token cap).</para></summary>
 public sealed partial class ProgramSolution
 {
     static readonly bool s_noSiteTokens = Environment.GetEnvironmentVariable("IL2WASM_NO_SITE_TOKENS") == "1";
     static readonly bool s_siteTrace = Environment.GetEnvironmentVariable("IL2WASM_SITE_TOKENS_TRACE") == "1";
     static readonly int s_tokenMax = int.TryParse(Environment.GetEnvironmentVariable("IL2WASM_SITE_TOKEN_MAX"), out int tm) ? tm : 60000;
+    static int s_capReported;
     static readonly int s_tokCap = int.TryParse(Environment.GetEnvironmentVariable("IL2WASM_SITE_TOKEN_CAP"), out int tc) ? tc : 1024;
 
     /// <summary>The token solve is running, or a query is reading its sets (the ordinary state is swapped out).</summary>
@@ -90,6 +94,10 @@ public sealed partial class ProgramSolution
         return _tokCones[t] = [.. all];
     }
 
+    /// <summary>The ids an unknown set of a static type stands for: its cone, less the tokens of the clones that are on (no unknown
+    /// set holds one: the audit turns off a clone whose token reaches one).</summary>
+    int[] UnknownConeIds(TypeDesc t) => _tokMode && _tokByType != null && _tracked.Count > 0 ? TokenCone(t) : ConeIds(t);
+
     /// <summary>The site token of an allocation node, or null (a site no token was made for: the type's own).</summary>
     int? SiteToken(MethodDesc m, Node n) => _tokSite.TryGetValue((m, n.Id), out int t) ? t : null;
 
@@ -112,7 +120,8 @@ public sealed partial class ProgramSolution
     bool RegisterTokens()
     {
         _tokN = _all!.Length;
-        _tokType.Clear(); _tokSite.Clear(); _literalTokens.Clear(); _tokCones.Clear(); _callTok.Clear();
+        _tokType.Clear(); _tokSite.Clear(); _literalTokens.Clear(); _tokCones.Clear(); _tokTopCones.Clear(); _callTok.Clear();
+        ClearClones();
         _tokByType = new List<int>?[_tokN];
         _allIndex ??= BuildAllIndex();
         int IndexOf(TypeDesc? t)
@@ -146,15 +155,17 @@ public sealed partial class ProgramSolution
                     {
                         var ids = new List<int>();
                         foreach (var ft in fr.Types) if (IndexOf(ft) is var fi and >= 0) ids.Add(NewToken(fi));
-                        if (ids.Count == fr.Types.Length && ids.Count > 0) _callTok[(m, n.Id)] = [.. ids];
-                        if (_tokType.Count > s_tokenMax) return false;
+                        if (ids.Count == fr.Types.Length && ids.Count > 0) { _callTok[(m, n.Id)] = [.. ids]; _freshCalls.Add((m, n, fcm)); }
                         continue;
                     }
                     if (ti < 0) continue;
                     _tokSite[(m, n.Id)] = NewToken(ti);
-                    if (_tokType.Count > s_tokenMax) return false;
                 }
         }
+        // (every site counted before the cap is tested, so that the line past it names the real number)
+        if (_tokType.Count > s_tokenMax) return false;
+        // (the clones of the fresh calls whose results are isolated structures: CloneTokens.cs)
+        if (!RegisterClones()) return false;
         return _tokType.Count <= s_tokenMax;
     }
 
@@ -273,6 +284,8 @@ public sealed partial class ProgramSolution
                                 case Opc.Box when (leaf.X as TypeDesc ?? leaf.Type) is { } bt: lt = [bt]; break;
                                 case Opc.Call when IsTakeOfNewString(leaf): lt = [leaf.Type ?? ((MethodDesc)leaf.X!).Instantiation[0]]; break;
                                 case Opc.Call when leaf.X is MethodDesc fc && (CallKind)leaf.Sub == CallKind.Direct && leaf.Kind == VK.Ref && FreshInfo(fc) is { } inner: lt = inner.Types; break;
+                                // (a local that holds only fresh arrays, trimmed by Array.Resize: CloneTokens.RootSlot)
+                                case Opc.VarLd when !s_noCloneTokens && leaf.Kind == VK.Ref && FreshSlotTypes(m, body, (int)leaf.I, users) is { } slt: lt = slt; break;
                             }
                             if (lt == null || !OnlyBenign(m, users, leaf, true, 3)) continue;
                             leaves.Add(leaf);
@@ -308,25 +321,50 @@ public sealed partial class ProgramSolution
         SiteTokensSolved = false;
         if (s_noSiteTokens || !Threaded && !SiteGroupsRequested || !TypeSetsSolved || s_noTypeSets) return;
         var clock = Stopwatch.StartNew();
+        long allocated0 = s_siteTrace ? GC.GetTotalAllocatedBytes() : 0;
         EnsureIndex();
         if (!RegisterTokens())
         {
-            if (s_siteTrace) Console.Error.WriteLine($"site tokens: more than {s_tokenMax} allocation sites: not made");
+            // (in every build, not only under the trace: past the cap every thread answer falls back to the types, a loss of
+            // precision the program would otherwise not see; backlog 20261206-024743)
+            // (once per process: the rounds of one compile would repeat it)
+            if (System.Threading.Interlocked.Exchange(ref s_capReported, 1) == 0)
+                Console.Error.WriteLine($"site tokens: {_tokType.Count} sites over the cap {s_tokenMax}: thread answers by type");
             _tokStore = null; _tokByType = null; _tokType.Clear(); _tokSite.Clear(); _literalTokens.Clear();
             return;
         }
         var normalTime = TypeSetsTime;
-        var store = new TsStore();
-        SwapStore(store);
-        _tokMode = true;
-        try { SolveTypeSetsOnce(externalRoots); }
-        finally { _tokMode = false; }
-        SwapStore(store);
-        _tokStore = store;
+        int evaluations = 0;
+        for (int pass = 0; ; pass++)
+        {
+            var store = new TsStore();
+            SwapStore(store);
+            _tokMode = true;
+            TrackClones();
+            try { SolveTypeSetsOnce(externalRoots); }
+            finally { _tokMode = false; }
+            SwapStore(store);
+            _tokStore = store;
+            evaluations += TypeSetsTime.Evaluations;
+            // (a clone whose roots reach what the solve reads by type is turned off, and the solve runs again: CloneTokens.AuditClones)
+            SiteTokensSolved = true;
+            bool again = pass < 3 && AuditClones();
+            SiteTokensSolved = false;
+            if (!again) break;
+            if (s_siteTrace) Console.Error.WriteLine($"site tokens: clones turned off, solving again ({clock.ElapsedMilliseconds} ms so far)");
+        }
+        TypeSetsTime = TypeSetsTime with { Evaluations = evaluations };
         SiteTokenTime = (clock.ElapsedMilliseconds, _tokType.Count, TypeSetsTime.Evaluations, TypeSetsTime.TopVars);
         TypeSetsTime = normalTime;
         SiteTokensSolved = true;
-        if (s_siteTrace) Console.Error.WriteLine($"site tokens: {_tokType.Count} allocation sites ({_literalTokens.Count} literals) over {_tokN} types, {SiteTokenTime.Ms} ms, {SiteTokenTime.Evaluations} evaluations, {SiteTokenTime.TopVars} unknown variables (the type sets: {normalTime.Ms} ms, {normalTime.Evaluations} evaluations, {normalTime.TopVars} unknown)");
+        if (s_cloneTrace) foreach (var line in CloneReport()) Console.Error.WriteLine("clones: " + line);
+        if (s_cloneReadTrace != null)
+            foreach (var m in Methods.Items)
+                if (m.ToString()!.Contains(s_cloneReadTrace) && HeldBody(m) is { } tb)
+                    foreach (var b in tb.Blocks) foreach (var n in b.Code)
+                        if (n.Kind == VK.Ref && TryTokensOfNode(m, n.Id, out var ts))
+                            Console.Error.WriteLine($"clones: node {n.Id} {n.Op} {n.X} in {m}: {(ts is { } tss ? tss.Count + " " + string.Join(",", tss.Items.ToArray().Take(6).Select(t => t + "(" + TokenName(t) + ")")) : "Top")}");
+        if (s_siteTrace) Console.Error.WriteLine($"site tokens: {_tokType.Count} allocation sites ({_literalTokens.Count} literals) over {_tokN} types, {SiteTokenTime.Ms} ms, {SiteTokenTime.Evaluations} evaluations, {SiteTokenTime.TopVars} unknown variables (the type sets: {normalTime.Ms} ms, {normalTime.Evaluations} evaluations, {normalTime.TopVars} unknown), {(GC.GetTotalAllocatedBytes() - allocated0) >> 20} MB allocated");
     }
 
     // ---- what ThreadEscape asks
@@ -335,7 +373,7 @@ public sealed partial class ProgramSolution
     internal TypeDesc TokenType(int id) => TypeOfId(id);
 
     /// <summary>A token for a trace: the type, and where it is allocated.</summary>
-    internal string TokenName(int id) => id < _tokN ? "unknown " + _all![id] : _tokType.Count > id - _tokN && _tokDesc.Count > id - _tokN ? _all![_tokType[id - _tokN]] + " at " + _tokDesc[id - _tokN] : "?";
+    internal string TokenName(int id) => id < _tokN ? "unknown " + _all![id] : _tokType.Count > id - _tokN && _tokDesc.Count > id - _tokN ? (_literalIds.Contains(id) ? "literal " : "") + _all![_tokType[id - _tokN]] + " at " + _tokDesc[id - _tokN] : "?";
 
     /// <summary>The number of ids (the constructed types' own and the sites').</summary>
     internal int TokenIdCount => _tokN + _tokType.Count;
@@ -354,11 +392,11 @@ public sealed partial class ProgramSolution
     {
         if (_tokByType == null) return [];
         var cone = ConeOf(t);
-        if (_tokCones.TryGetValue(t, out var known)) return known;
+        if (_tokTopCones.TryGetValue(t, out var known)) return known;
         var all = new List<int>(cone);
-        foreach (int i in cone) if (_tokByType[i] is { } l) all.AddRange(l);
+        foreach (int i in cone) if (_tokByType[i] is { } l) foreach (int x in l) if (!_tracked.Contains(x)) all.Add(x);
         all.Sort();
-        return _tokCones[t] = [.. all];
+        return _tokTopCones[t] = [.. all];
     }
 
     /// <summary>The ids of one constructed type: its own and its sites'.</summary>
