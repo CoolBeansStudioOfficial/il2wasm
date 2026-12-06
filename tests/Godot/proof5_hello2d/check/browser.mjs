@@ -64,7 +64,8 @@ export async function check(args) {
   for (const f of ['index.html', 'main.mjs']) cpSync(join(project, 'web', f), join(site, f));
   for (const f of ['oracle-calls.txt', 'oracle-calls-panic.txt']) cpSync(join(project, f), join(site, f)); // (the page compares with them too)
   cpSync(join(root, 'host', 'godot-bridge.mjs'), join(site, 'host', 'godot-bridge.mjs'));
-  for (const f of ['il2wasm-web.mjs', 'debuginfo.mjs', 'godot-web.mjs', 'module-worker.mjs', 'run-module.mjs', 'vfs.mjs']) cpSync(join(root, 'host', 'web', f), join(site, 'host', 'web', f));
+  cpSync(join(root, 'host', 'io-core.mjs'), join(site, 'host', 'io-core.mjs'));
+  for (const f of ['il2wasm-web.mjs', 'debuginfo.mjs', 'godot-web.mjs', 'module-worker.mjs', 'run-module.mjs', 'vfs.mjs', 'io-worker.mjs']) cpSync(join(root, 'host', 'web', f), join(site, 'host', 'web', f));
   // host/web/debuginfo.mjs is host/engine.mjs's reader of the debug sections: the two must not drift
   {
     const norm = (s) => s.replaceAll('\r\n', '\n');

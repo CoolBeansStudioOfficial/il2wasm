@@ -194,6 +194,12 @@ namespace System.Threading
                 Rt.RuntimeUnlock();
                 throw new SynchronizationLockException();
             }
+            // (Monitor.Mono.cs's ObjWait: a wait that may block needs threads; with one driven by the host it throws, Boundary/EventLoop.cs)
+            if (millisecondsTimeout != 0 && Il2Wasm.Runtime.EventLoop.HostDriven)
+            {
+                Rt.RuntimeUnlock();
+                RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+            }
             // release the lock entirely, and wait for a pulse: at the end of the waiters
             int depth = Mem.LoadI32(e + 8);
             Mem.StoreI32(e + 4, 0);

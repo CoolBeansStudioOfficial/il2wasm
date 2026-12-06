@@ -194,6 +194,8 @@ internal sealed class WasmGlobal
 internal sealed class WasmTag
 {
     public FuncType Type; public int Index = -1; public string Name;
+    /// <summary>The tag's export name, or null (a host that throws the module's exceptions: Web API bindings).</summary>
+    public string? Export;
     public WasmTag(string name, FuncType t) { Name = name; Type = t; }
 }
 

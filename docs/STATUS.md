@@ -36,6 +36,7 @@ Figures are from the last measured runs (2026-12-04 and the finish-frontend-4 me
 | frames-threads.mjs (same run) | threads scale 1.8x on 2 threads; pchurn/ptree at 4 and 8 threads spike (19 to 60 ms worst) on the 4-core runner, where arithmetic alone scales 2.85x/3.38x; the tree's replace part is 10x NativeAOT's |
 | Self-hosting | il2wasm compiles itself to a 13 MB module, and the self-hosted build's output matches the .NET build's byte for byte (docs/SELFHOST-IL.md) |
 | Determinism | the same module bytes on every run and machine (tools/determinism.sh; SPEC 7) |
+| A page's main thread | a module with one thread (`--no-threads`) on a host whose main thread must not block is driven by the host's event loop, as .NET's single-threaded browser build (host/README.md, "A page's main thread"): f224-f226 (`// no-block`), the page variant of host-imports-check and tools/page-check.mjs (Chromium) pass, shipped and checked |
 
 ## Landed on main (integrator)
 
@@ -71,6 +72,19 @@ The bar is that every NetWasm case passes, apart from timing the spec allows. Op
 6. **The exit heap check's LifoBlockerNode flake** is rarer since heapcheck-flake (the workers parked before the mark
    pass) but not gone: under load (4 test processes on 4 cores) t035 checked reports a `LowLevelLifoSemaphore+LifoBlockerNode`
    unreachable in about 1 run of 6, on main before the merge as after it (t598 once too). Not yet diagnosed further.
+7. **The page's event loop, what is left** (host/README.md, "A page's main thread"):
+   - `tools/host-imports-check.mjs` and `tools/page-check.mjs` are not in CI (page-check needs Chromium and Playwright).
+   - Pre-existing on main, Node's loop inside waits (a one-thread build where the main thread may block): a wait nested in a
+     wait the loop runs (a continuation that waits, run from the wait of `HandleAsyncEntryPoint`) ends the outer wait with
+     `ThreadInterruptedException` (both use the thread's one `WaitSubsystem.ThreadWaitInfo`). The page mode does not nest waits.
+8. **The network in a build with one thread whose main thread may block.** HttpClient and ClientWebSocket work on every
+   host for a module with threads and for a module with one thread driven by the host's event loop (a page's own
+   thread, `host/run.mjs --no-block`): .NET's browser builds over the host's fetch and WebSocket (docs/CORELIB.md 5.1,
+   host/README.md "HTTP and WebSockets"; tests f240 to f243, f243 under `--no-block`; `tools/web-net-check.mjs` in a
+   headless browser runs threaded modules in the page's workers and one-thread modules on the page's own thread through
+   `run-page.mjs` and `pageNet`, against the Node host). A one-thread build run where the main thread may block (plain Node without
+   `--no-block`) has no completion path: the pump thread cannot start, so its first request throws
+   `PlatformNotSupportedException`. Serving it would mean polling the completions inside EventLoop.Wait32's pump.
 
 The build cost is a known gap: the self-hosted compiler takes minutes and up to 8 GB to build, against NativeAOT-LLVM's
 80 s. Don't re-measure it as a finding.
@@ -105,9 +119,11 @@ Other checks. The header of each tool says how to run it.
 | `tools/netwasm-suite.mjs` | NetWasm's 470 test cases under .NET (the oracle) and il2wasm. The oracle's .NET runs need `--oracle-here`, because some cases call Debugger.Launch. Run them on a spare machine or through the `netwasm-oracle` workflow, then `merge-oracle`. |
 | `tools/bench.mjs`, `tools/frames.mjs`, `tools/frames-threads.mjs` | Speed, memory and size against NativeAOT-LLVM's WebAssembly build, in the same engine. Compare against the wasm build, never the native exe. |
 | `tools/selfhost-il.mjs` | The self-hosted compiler's output against the .NET build's, byte for byte (docs/SELFHOST-IL.md has the recipe). |
-| `tools/packages.mjs`, `tools/host-imports-check.mjs` | NuGet packages, native libraries and package host imports (tests/Packages). |
+| `tools/packages.mjs`, `tools/host-imports-check.mjs` | NuGet packages, native libraries and package host imports (tests/Packages); host-imports-check also runs the probe as on a page's main thread (`host/run.mjs --no-block`). |
+| `tools/page-check.mjs` | A module with one thread on a real Chromium page's main thread (`host/web/run-page.mjs`), through Playwright. |
 | `tools/determinism.sh` | The module hashes. Run it twice on each machine and compare. |
 | `tools/watch-run.mjs` | Runs a command under a memory and time cap. gate-il.sh uses it. |
+| `tools/net-test-server.mjs`, `tools/web-net-check.mjs` | The local HTTP and WebSocket server of the network tests (the IL test runner starts it for f240 to f243), and the browser host's network in a headless Chromium: modules' output against the Node host's (a one-thread module on the page's own thread against `--no-block`), and the page-thread imports. |
 | `tools/retired-check.mjs` | Fails if the retired compiler comes back. CI runs it first. |
 
 Every suite runs on GitHub; the desk runs single programs only.
@@ -135,7 +151,7 @@ Every suite runs on GitHub; the desk runs single programs only.
 | `src/Il2Wasm/Upstream` | il2wasm's part of the core library (memory, counting, groups, exceptions, threads, host imports), plus manifests of what changes in dotnet/runtime's sources (docs/UPSTREAM.md, docs/CORELIB.md). |
 | `src/Il2Wasm.Cli` | The `il2wasm` command line. |
 | `build/Il2Wasm.targets` | `dotnet publish -p:Il2WasmPublish=true`. |
-| `host/` | The JavaScript hosts: Node, the browser and Godot (host/README.md). |
+| `host/` | The JavaScript hosts: Node, the browser and Godot (host/README.md). A page's main thread: `host/run.mjs --no-block` (emulated), `host/web/run-page.mjs`; the runtime's side is `Upstream/System.Private.CoreLib/Boundary/EventLoop.cs`. |
 | `tests/Il2Wasm.IL.Tests` | The test runner. Each program in `Programs`, `FrameworkPrograms` (f), `CyclePrograms` (c), `ThreadPrograms` (t) and `RuntimePrograms` (r) runs under .NET and il2wasm, the outputs are compared, and the heap is checked at exit. To add a test, add a file with the next number. |
 | `tests/Packages`, `tests/Godot`, `tests/CoreLibNatives` | Package and native-library projects, the Godot proofs, and CoreLib's native-call coverage. |
 | `tests/Conformance`, `tests/Load`, `tests/selfhost/csc` | The old suite's programs: an oracle still to port (tests/Conformance/README.md). |

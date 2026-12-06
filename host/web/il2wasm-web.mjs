@@ -1,7 +1,20 @@
 // The engine imports of a module (module "il2wasm": host/engine.mjs has their Node form and their list) in a browser:
 // console, time, the command line and environment, stack traces, and optionally files (vfs.mjs) and threads (a pool of
-// workers on the shared memory, threads.mjs). HTTP is not in this host yet: a module that calls it is told so.
+// workers on the shared memory, threads.mjs) and the network (HttpClient and ClientWebSocket over the page's fetch and
+// WebSocket, host/io-core.mjs: from a module's worker through the page's I/O worker, run-module.mjs; for a module on
+// the page's own thread, pageNet below).
 import { debugInfo } from './debuginfo.mjs';
+import { inlineNet, usesNet } from '../io-core.mjs';
+
+/** The network for a module run on the page's own thread, which may not block (a build with one thread, driven by the
+ * page's event loop: Boundary/EventLoop.cs): the http_* and ws_* imports run the fetches and sockets on the page, and
+ * each completion is handed to the module from the page's loop through its export il2wasm_host_complete.
+ * getExports: () => the instance's exports (the imports are made before the instance). Returns { imports (pass them as
+ * webImports' options.net), take(), pending() } (io-core.mjs's inlineNet; options.deliver replaces the export call). */
+export function pageNet(getMemory, getExports, options = {}) {
+  const deliver = getExports ? (op, result, length) => getExports().il2wasm_host_complete(op, result, length) : undefined;
+  return inlineNet(getMemory, { warn: (text) => console.warn(text), deliver, ...options });
+}
 
 // (the ABI check of host/engine.mjs, for the browser: the module's il2wasm.version section)
 const abiVersions = [1];
@@ -12,7 +25,8 @@ function checkAbi(module) {
   if (!m || !abiVersions.includes(+m[1])) throw new Error(`this host understands il2wasm ABI ${abiVersions.join(', ')}; the module says: ${new TextDecoder().decode(s[0]).trim().replace(/\n/g, ', ')}`);
 }
 
-/** The memory a module imports (env.memory: its least and greatest size in pages), read from its bytes. */
+/** The memory a module imports (env.memory: its least and greatest size in pages, and whether it is shared: the limits'
+ * flag 2, which a module with threads sets; a module that runs no thread may import unshared memory), read from its bytes. */
 export function memoryLimits(bytes) {
   const leb = (p) => { let r = 0, s = 0, x; do { x = bytes[p.i++]; r += (x & 0x7f) * 2 ** s; s += 7; } while (x & 0x80); return r; };
   const p = { i: 8 };
@@ -24,7 +38,7 @@ export function memoryLimits(bytes) {
         const mod = name(), field = name(), kind = bytes[p.i++];
         if (kind === 0) leb(p);
         else if (kind === 1) { p.i++; const f = leb(p); leb(p); if (f & 1) leb(p); }
-        else if (kind === 2) { const f = leb(p), min = leb(p), max = f & 1 ? leb(p) : 65536; if (mod === 'env' && field === 'memory') return { initial: min, maximum: max }; }
+        else if (kind === 2) { const f = leb(p), min = leb(p), max = f & 1 ? leb(p) : 65536; if (mod === 'env' && field === 'memory') return { initial: min, maximum: max, shared: (f & 2) !== 0 }; }
         else if (kind === 3) p.i += 2;
         else if (kind === 4) { p.i++; leb(p); }
       }
@@ -32,12 +46,15 @@ export function memoryLimits(bytes) {
     }
     p.i = end;
   }
-  return { initial: 256, maximum: 16384 };
+  return { initial: 256, maximum: 16384, shared: true };
 }
 
 /** out: { write(text), error(type, message, stack), mainCanBlock }; options: { args: [string], env: { name: value },
  * epoch (performance.timeOrigin of the page, so every thread's clock is one clock), fs (vfs imports),
- * threads ({ processor_count, thread_spawn }) }. */
+ * threads ({ processor_count, thread_spawn }), and for a module with one thread on the page's own thread (mainCanBlock false:
+ * this page's event loop drives it, run-page.mjs, Boundary/EventLoop.cs): exports() (the instance's exports once it exists),
+ * ended() (true once the program has ended: no more calls), onMainAsync(), onMainFinished(exitCode); net (the http_*, ws_* and completion imports: module-worker.mjs's, or pageNet's,
+ * which webImports makes itself for a module on the page's own thread that imports the network) }. */
 export function webImports(module, getMemory, out, options = {}) {
   checkAbi(module);
   let infoCache = null;
@@ -65,6 +82,10 @@ export function webImports(module, getMemory, out, options = {}) {
     return result;
   };
   const epoch = options.epoch ?? performance.timeOrigin;
+  // (the page's event loop, for a module with one thread on the page's thread: the export calls it makes run from the loop, one at
+  // a time, never inside a call into the module; setTimeout 0 as .NET's browser runtime schedules its background job)
+  let hostTimer = null;
+  const callExport = (name) => { if (!options.ended?.()) options.exports()[name](); };
   const imports = {
     write: (ptr, len) => out.write(str(ptr, len)),
     write_utf8: (ptr, len) => out.write(utf8(ptr, len)),
@@ -82,6 +103,10 @@ export function webImports(module, getMemory, out, options = {}) {
     },
     report_exception: (tp, tl, mp, ml, sp, sl) => out.error(str(tp, tl), str(mp, ml), str(sp, sl)),
     main_can_block: () => (out.mainCanBlock ? 1 : 0),
+    schedule_timer: (ms) => { clearTimeout(hostTimer); hostTimer = setTimeout(() => { hostTimer = null; callExport('il2wasm_timers'); }, ms); },
+    schedule_work: () => { setTimeout(() => callExport('il2wasm_work'), 0); },
+    main_async: () => options.onMainAsync?.(),
+    main_finished: (code) => options.onMainFinished?.(code),
     now_ms: () => Date.now(),
     monotonic_ns: () => BigInt(Math.round((performance.timeOrigin - epoch + performance.now()) * 1e6)),
     // the CPU time (Environment.CpuUsage): a page has no CPU clock, so its time since the page started is user time
@@ -111,10 +136,14 @@ export function webImports(module, getMemory, out, options = {}) {
     thread_spawn: () => { out.error('NotSupportedException', 'this host starts no threads for the module', ''); return -1; },
     ...(options.fs ?? {}),
     ...(options.threads ?? {}),
+    // (the network: given, or, for a module with one thread on the page's own thread, the page's own: pageNet)
+    ...(options.net ?? (!out.mainCanBlock && options.exports && usesNet(module)
+      ? pageNet(getMemory, null, { deliver: (op, result, length) => { if (!options.ended?.()) options.exports().il2wasm_host_complete(op, result, length); } }).imports
+      : {})),
   };
-  // what the module imports and this host does not have (HTTP): said when called
+  // what the module imports and this host was not given (the network, when no net was passed): said when called
   for (const imp of WebAssembly.Module.imports(module))
     if (imp.module === 'il2wasm' && imp.kind === 'function' && !imports[imp.name])
-      imports[imp.name] = () => { throw new Error(`il2wasm.${imp.name} is not available in the browser host yet`); };
+      imports[imp.name] = () => { throw new Error(`il2wasm.${imp.name} is not available in this host (${/^(http|ws|host)_/.test(imp.name) ? 'the network was not given: run the module with run-module.mjs, or pass pageNet\'s imports as options.net' : 'not implemented'})`); };
   return imports;
 }

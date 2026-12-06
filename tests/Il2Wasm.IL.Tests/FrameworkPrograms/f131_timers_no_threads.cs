@@ -41,7 +41,9 @@ static class Program
         Console.WriteLine("when all " + string.Join(",", order));
 
         using var sem = new SemaphoreSlim(0);
-        using var release = new Timer(_ => sem.Release(), null, 30, Timeout.Infinite);
+        // (300 ms: the oracle is .NET in a loaded test process, and a release due 30 ms after it was set came before the
+        // short wait when the process was descheduled that long, so .NET itself printed "short True, long False")
+        using var release = new Timer(_ => sem.Release(), null, 300, Timeout.Infinite);
         Console.WriteLine("sem short " + sem.Wait(5));
         Console.WriteLine("sem long " + sem.Wait(2000));
 

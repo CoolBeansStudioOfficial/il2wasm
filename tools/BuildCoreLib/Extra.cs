@@ -14,7 +14,7 @@ using Microsoft.CodeAnalysis.Text;
 static class ExtraLibs
 {
     /// <summary>Libraries built from source. Each needs Upstream/&lt;Library&gt;/manifest.txt (CoreLibManifest lists them in Libraries.All).</summary>
-    public static readonly string[] Libraries = ["System.IO.IsolatedStorage", "System.Net.Requests", "System.Net.WebClient", "System.Net.NetworkInformation", "System.Net.Mail", "System.IO.Compression.Brotli"];
+    public static readonly string[] Libraries = ["System.IO.IsolatedStorage", "System.Net.Requests", "System.Net.WebClient", "System.Net.NetworkInformation", "System.Net.Mail", "System.IO.Compression.Brotli", "System.Net.Http", "System.Net.WebSockets.Client"];
 
     /// <summary>Builds every library but those in <paramref name="skip"/>, which keep the pack's own assembly (Layout copied it) and lose a pdb an
     /// earlier build left.</summary>

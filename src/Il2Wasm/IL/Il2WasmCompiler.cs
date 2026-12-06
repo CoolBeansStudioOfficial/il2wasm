@@ -36,6 +36,8 @@ public sealed class CompileOptions
     public IReadOnlyList<string> Plugins { get; init; } = [];
     /// <summary>When set, the module's sourceMappingURL section names the source map there (SPEC 6.3).</summary>
     public string? SourceMapUrl { get; init; }
+    /// <summary>The Web API binding backend (docs/WEB-BINDINGS.md): "js" (the default).</summary>
+    public string WebBinding { get; init; } = "js";
 }
 
 /// <summary>What a compile gives: the module, its diagnostics, its source map, and the files a host needs beside it.</summary>
@@ -48,6 +50,9 @@ public sealed class CompileResult
     public string? SourceMap { get; init; }
     /// <summary>Files to place in the module's directory: native libraries' WASM, host-import modules' JavaScript.</summary>
     public IReadOnlyList<string> Files { get; init; } = [];
+    /// <summary>Files the compiler wrote, to place in the module's directory: (name, content), e.g. the Web API bindings'
+    /// web.glue.mjs.</summary>
+    public IReadOnlyList<(string Name, byte[] Content)> GeneratedFiles { get; init; } = [];
     public bool Success => Module.Length > 0 && !Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error);
 }
 
@@ -75,7 +80,9 @@ public static class Il2WasmCompiler
         var entry = main.EntryPoint;
         // (the project's feature switches: its runtimeconfig.json's configProperties)
         Reach.Features.LoadRuntimeConfig(Path.ChangeExtension(mainPath, ".runtimeconfig.json"));
-        var c = new IlCompiler(ctx) { Checked = o.Checked, MaxPages = o.MaxPages };
+        if (Lower.WebBindingBackends.Make(o.WebBinding) is not { } webBackend)
+            return Failed("IL2W0005", $"no web binding backend '{o.WebBinding}' (there is: {string.Join(", ", Lower.WebBindingBackends.Names)})");
+        var c = new IlCompiler(ctx) { Checked = o.Checked, MaxPages = o.MaxPages, WebBackend = webBackend };
         c.KeepMetadata.AddRange(o.KeepMetadata.Distinct());
         c.ProgramModule = main;
         foreach (var f in appFiles) c.ExportModules.Add(ctx.Load(Path.GetFileNameWithoutExtension(f)));
@@ -88,7 +95,7 @@ public static class Il2WasmCompiler
             return Failed("IL2W0004", $"{mainPath} has no Main and no assembly of the program has an export ([UnmanagedCallersOnly(EntryPoint = ...)])");
         var bytes = c.Compile(entry);
         if (o.SourceMapUrl != null) bytes = WithCustomSection(bytes, "sourceMappingURL", Encoding.UTF8.GetBytes(o.SourceMapUrl));
-        return new CompileResult { Module = bytes, Diagnostics = c.Diagnostics.Distinct().ToList(), SourceMap = c.SourceMap, Files = c.FilesBesideModule().ToList() };
+        return new CompileResult { Module = bytes, Diagnostics = c.Diagnostics.Distinct().ToList(), SourceMap = c.SourceMap, Files = c.FilesBesideModule().ToList(), GeneratedFiles = c.GeneratedFilesBesideModule().ToList() };
     }
 
     static CompileResult Failed(string id, string message) => new() { Diagnostics = [new Diagnostic(DiagnosticSeverity.Error, id, message)] };

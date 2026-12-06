@@ -16,16 +16,25 @@ for il2wasm's features, as the IL trimmer fixes them), and the files under `Boun
 
 - replaced: `src/libraries/System.Net.Http/src/System/Net/Http/BrowserHttpHandler/BrowserHttpInterop.cs  # the browser runtime's JavaScript interop: the host's fetch, through imports (Boundary/BrowserHttpInterop.cs)`
 
+### System.Net.WebSockets.Client
+
+- replaced: `src/libraries/System.Net.WebSockets.Client/src/System/Net/WebSockets/BrowserWebSockets/BrowserInterop.cs  # the browser runtime's JavaScript interop: the host's WebSocket, through imports (Boundary/BrowserWebSocketInterop.cs)`
+
 ### System.Private.CoreLib
 
 - replaced: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.Threads.cs  # il2wasm's workers have no JS event loop to yield to`
 - replaced: `src/libraries/System.Private.CoreLib/src/System/TimeZoneInfo.Unix.NonAndroid.cs  # no time zone database: the local zone has the engine clock's offset (Boundary/TimeZoneInfo.Il2Wasm.cs)`
+- replaced: `src/libraries/Common/src/Interop/Browser/Interop.Locale.Mono.cs  # hybrid globalization's internal call into the browser's JavaScript: under invariant globalization, Boundary/Natives/JsGlobalization.cs`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Reflection/AssemblyName.cs`: `return GetAssemblyNameInternal(null, assemblyFile);` becomes `ArgumentNullException.ThrowIfNull(assemblyFile); throw new PlatformNotSupportedException(SR.PlatformNotSupp...`
 - edit: `src/libraries/System.Private.CoreLib/src/System/Enum.cs`: `#define RARE_ENUMS` becomes `#undef RARE_ENUMS`
   - why: C# declares no enums over float, double, char or nint (as for NativeAOT): no code for them
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/CompilerServices/ConditionalWeakTable.cs`: `if (!_finalized)` becomes `if (false) /* il2wasm: a finalizer runs when the last reference has gone, once: nothing can reach the conta...`
 - edit: `src/libraries/System.Private.CoreLib/src/System/AppContext.cs`: `private static void OnFirstChanceException(Exception e, object? sender)` becomes `internal static void OnFirstChanceException(Exception e, object? sender)`
   - why: AppDomain.FirstChanceException: raised by the runtime's throw (Boundary/Runtime.cs, Rt.RaiseFirstChance)
 - edit: `src/libraries/System.Private.CoreLib/src/System/Environment.Variables.Unix.cs`: `return Utf8StringMarshaller.ConvertToManaged(Interop.Sys.GetEnv(variable));` becomes `EnsureEnvironmentCached();`
   - why: environment variables are the host's (section 8): the block is read once, on the first read, from the host (Boundary/Interop.Env.cs), as getenv would give it
+- edit: `src/libraries/System.Private.CoreLib/src/System/Environment.Browser.cs`: `private static string? GetProcessPath() => null;` becomes `private static string? GetProcessPath() => Il2Wasm.Runtime.CommandLine.ProcessPath();`
+  - why: the process path is the program the host started (Boundary/Interop.Env.cs, CommandLine.ProcessPath): IsolatedStorage and the like identify the application by it
 - edit: `src/libraries/System.Private.CoreLib/src/System/Buffers/SharedArrayPool.cs`: `_allTlsBuckets.Add(tlsBuckets, null);` becomes `(nothing)`
   - why: no garbage collector: a gen-2 collection callback never fires (array pools are not trimmed)
 - edit: `src/libraries/System.Private.CoreLib/src/System/Buffers/SharedArrayPool.cs`: `Gen2GcCallback.Register(s => ((SharedArrayPool<T>)s).Trim(), this);` becomes `(nothing)`
@@ -40,10 +49,41 @@ for il2wasm's features, as the IL trimmer fixes them), and the files under `Boun
   - why: a spin lock spins while its thread holds references it borrowed: its pauses are no safe points (Threads.SpinPause)
 - edit: `src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs`: `private const short DefaultMaxWorkerThreadCount = 10;` becomes `private const short DefaultMaxWorkerThreadCount = 1023;`
   - why: the thread pool's limit is a 32-bit target's (1023), not the browser's 10: a browser's workers are a fixed pool made up front, il2wasm's hosts start a thread when one is asked for; with 10 (or as many as there are processors, if more) threads blocked on work queued behind them, the pool could add none (PLINQ's producers waiting for one whose task was not running: the self-hosted compiler on 12 threads waited forever)
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/TimerQueue.Portable.cs`: `timerThread.UnsafeStart();` becomes `if (!Il2Wasm.Runtime.Rt.NoThreads()) timerThread.UnsafeStart(); else Il2Wasm.Runtime.EventLoop.RegisterTime...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.EnsureWorkerRequested();` becomes `if (Il2Wasm.Runtime.Rt.NoThreads()) Il2Wasm.Runtime.EventLoop.RequestWork(static () => ThreadPoolWorkQueue....`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.NotifyDispatchProgress(currentTickCount);` becomes `if (Il2Wasm.Runtime.Rt.NoThreads()) return true; /* il2wasm: a build with one thread is ThreadPool.Wasi.cs'...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.GetOrCreateThreadLocalCompletionCountNode();` becomes `Il2Wasm.Runtime.Rt.NoThreads() ? null! : PortableThreadPool.ThreadPoolInstance.GetOrCreateThreadLocalComple...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.SetMaxThreads(workerThreads, completionPortThreads);` becomes `Il2Wasm.Runtime.Rt.NoThreads() ? workerThreads == 1 && completionPortThreads == 1 : PortableThreadPool.Thre...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.SetMinThreads(workerThreads, completionPortThreads);` becomes `Il2Wasm.Runtime.Rt.NoThreads() ? workerThreads == 1 && completionPortThreads == 1 : PortableThreadPool.Thre...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.GetMaxThreads(out workerThreads, out completionPortThreads);` becomes `if (Il2Wasm.Runtime.Rt.NoThreads()) { workerThreads = 1; completionPortThreads = 1; return; } PortableThrea...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.GetMinThreads(out workerThreads, out completionPortThreads);` becomes `if (Il2Wasm.Runtime.Rt.NoThreads()) { workerThreads = 1; completionPortThreads = 1; return; } PortableThrea...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.GetAvailableThreads(out workerThreads, out completionPortThreads);` becomes `if (Il2Wasm.Runtime.Rt.NoThreads()) { workerThreads = 1; completionPortThreads = 1; return; } PortableThrea...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.NotifyWorkItemProgress();` becomes `if (!Il2Wasm.Runtime.Rt.NoThreads()) PortableThreadPool.ThreadPoolInstance.NotifyWorkItemProgress();`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.NotifyThreadBlocked();` becomes `!Il2Wasm.Runtime.Rt.NoThreads() && PortableThreadPool.ThreadPoolInstance.NotifyThreadBlocked();`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.NotifyThreadUnblocked();` becomes `if (!Il2Wasm.Runtime.Rt.NoThreads()) PortableThreadPool.ThreadPoolInstance.NotifyThreadUnblocked();`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.NotifyWorkItemComplete(threadLocalCompletionCountNode, currentTimeMs);` becomes `Il2Wasm.Runtime.Rt.NoThreads() || PortableThreadPool.ThreadPoolInstance.NotifyWorkItemComplete(threadLocalC...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `PortableThreadPool.ThreadPoolInstance.ReportThreadStatus(isWorking);` becomes `if (!Il2Wasm.Runtime.Rt.NoThreads()) PortableThreadPool.ThreadPoolInstance.ReportThreadStatus(isWorking);`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `return PortableThreadPool.ThreadPoolInstance.ThreadCount;` becomes `return Il2Wasm.Runtime.Rt.NoThreads() ? 1 : PortableThreadPool.ThreadPoolInstance.ThreadCount;`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs`: `return PortableThreadPool.ThreadPoolInstance.CompletedWorkItemCount;` becomes `return Il2Wasm.Runtime.Rt.NoThreads() ? 0 : PortableThreadPool.ThreadPoolInstance.CompletedWorkItemCount;`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Threading/TimerQueue.Portable.cs`: `_scheduledDueTimeMs = dueTimeMs;` becomes `_scheduledDueTimeMs = dueTimeMs; if (Il2Wasm.Runtime.Rt.NoThreads()) Il2Wasm.Runtime.EventLoop.TimerSchedul...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/CompilerServices/RuntimeFeature.cs`: `=> true;` becomes `=> !Il2Wasm.Runtime.EventLoop.HostDriven; /* il2wasm: false in a build with one thread driven by the host's...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/CompilerServices/RuntimeFeature.cs`: `#if FEATURE_WASM_MANAGED_THREADS` becomes `#if true // il2wasm: the check at run time (the next edit)`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/CompilerServices/RuntimeFeature.cs`: `System.Threading.Thread.AssureBlockingPossible();` becomes `Il2Wasm.Runtime.EventLoop.ThrowIfHostDriven(); /* il2wasm: a wait that would block throws PlatformNotSuppor...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Number.Formatting.cs`: `private const int SmallNumberCacheLength =` becomes `private const int SmallNumberCacheLength = 300; private const int SmallNumberCacheLengthMono =`
 - edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Dictionary.cs`: `#if TARGET_64BIT` becomes `#if true`
   - why: a hash table picks its bucket by two multiplications (upstream does so on 64-bit targets only; a division otherwise)
 - edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/HashSet.cs`: `#if TARGET_64BIT` becomes `#if true`
   - why: a hash table picks its bucket by two multiplications (upstream does so on 64-bit targets only; a division otherwise)
+- edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/List.cs`: `Array.Copy(_items, newItems, _size);` becomes `if (Il2Wasm.Runtime.Rt.GrowInto(this, _items, newItems, _size)) return; if (!Il2Wasm.Runtime.Rt.MoveRange(_...`
+  - why: a list of references that grows: its new array takes the items and the old one's place in one step where the items are members of a group (Boundary/Runtime.cs, Rt.GrowInto); false, and the copy as upstream, anywhere else
+- edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Dictionary.cs`: `Resize();` becomes `entries = null; Resize();`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Dictionary.cs`: `Array.Copy(_entries, entries, count);` becomes `int[]? il2wasmBuckets = forceNewHashCodes ? null : new int[newSize]; if (il2wasmBuckets == null || !Il2Wasm...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Dictionary.cs`: `_buckets = new int[newSize];` becomes `_buckets = il2wasmBuckets ?? new int[newSize];`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/HashSet.cs`: `Resize();` becomes `entries = null; Resize();`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/HashSet.cs`: `Array.Copy(_entries, entries, count);` becomes `int[]? il2wasmBuckets = forceNewHashCodes ? null : new int[newSize]; if (il2wasmBuckets == null || !Il2Wasm...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/HashSet.cs`: `_buckets = new int[newSize];` becomes `_buckets = il2wasmBuckets ?? new int[newSize];`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Queue.cs`: `Array.Copy(_array, _head, newarray, 0, _array.Length - _head);` becomes `bool il2wasmMoved = Il2Wasm.Runtime.Rt.MoveRotated(_array, _head, newarray, _size); if (!il2wasmMoved) Arra...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Queue.cs`: `Array.Copy(_array, 0, newarray, _array.Length - _head, _tail);` becomes `if (!il2wasmMoved) Array.Copy(_array, 0, newarray, _array.Length - _head, _tail);`
 - edit: `src/libraries/System.Private.CoreLib/src/System/Span.cs`: `SpanHelpers.ClearWithReferences(ref Unsafe.As<T, IntPtr>(ref _reference), (uint)_length * (nuint)(sizeof(T)...` becomes `for (int i = 0; i < _length; i++) Unsafe.Add(ref _reference, i) = default!;`
   - why: Span<T>.Clear over references releases them (the upstream loop writes zeros over them)
 - edit: `src/libraries/System.Private.CoreLib/src/System/SpanHelpers.T.cs`: `=> IndexOfValueType(ref Unsafe.As<char, short>(ref searchSpace), (short)value, length);` becomes `=> Il2Wasm.Runtime.TextScan.IndexOfChar(ref searchSpace, value, length);`
@@ -54,6 +94,14 @@ for il2wasm's features, as the IL trimmer fixes them), and the files under `Boun
   - why: the text scans with 128-bit instructions (Boundary/TextScan.cs)
 - edit: `src/libraries/System.Private.CoreLib/src/System/Text/Ascii.CaseConversion.cs`: `if (!conversionIsWidthPreserving && !Vector128.IsHardwareAccelerated)` becomes `if (sizeof(TFrom) == 2 && sizeof(TTo) == 2) i = Il2Wasm.Runtime.TextScan.ChangeCase16((int)pSrc, (int)pDest...`
   - why: the text scans with 128-bit instructions (Boundary/TextScan.cs)
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/Intrinsics/Scalar.cs`: `short.CopySign((short)(object)value, (short)(object)sign)` becomes `unchecked(((short)(object)value ^ (short)(object)sign) < 0 ? (short)(-(short)(object)value) : (short)(objec...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/Intrinsics/Scalar.cs`: `int.CopySign((int)(object)value, (int)(object)sign)` becomes `unchecked(((int)(object)value ^ (int)(object)sign) < 0 ? (int)(-(int)(object)value) : (int)(object)value)`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/Intrinsics/Scalar.cs`: `long.CopySign((long)(object)value, (long)(object)sign)` becomes `unchecked(((long)(object)value ^ (long)(object)sign) < 0 ? (long)(-(long)(object)value) : (long)(object)value)`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/Intrinsics/Scalar.cs`: `nint.CopySign((nint)(object)value, (nint)(object)sign)` becomes `unchecked(((nint)(object)value ^ (nint)(object)sign) < 0 ? (nint)(-(nint)(object)value) : (nint)(object)value)`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/Intrinsics/Scalar.cs`: `sbyte.CopySign((sbyte)(object)value, (sbyte)(object)sign)` becomes `unchecked(((sbyte)(object)value ^ (sbyte)(object)sign) < 0 ? (sbyte)(-(sbyte)(object)value) : (sbyte)(objec...`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/InteropServices/CriticalHandle.cs`: `protected IntPtr handle;` becomes `protected IntPtr handle; internal IntPtr Il2WasmHandle => handle; /* (read by the marshaller: Marshal.Mono....`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/Intrinsics/Vector64.cs`: `T sum = default!;` becomes `T sum = default!; bool il2wasmFirst = true;`
+- edit: `src/libraries/System.Private.CoreLib/src/System/Runtime/Intrinsics/Vector64.cs`: `sum = Scalar<T>.Add(sum, vector.GetElementUnsafe(index));` becomes `sum = il2wasmFirst ? vector.GetElementUnsafe(index) : Scalar<T>.Add(sum, vector.GetElementUnsafe(index)); i...`
 
 ### System.Private.Xml.Linq
 
@@ -65,19 +113,33 @@ for il2wasm's features, as the IL trimmer fixes them), and the files under `Boun
 ## System.Private.CoreLib: the runtime half
 
 Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2wasm supplies against its own runtime
-(`src/Il2Wasm/Upstream/System.Private.CoreLib/Runtime`): 63 changed, 47 as upstream, 1 il2wasm's own.
+(`src/Il2Wasm/Upstream/System.Private.CoreLib/Runtime`): 65 changed, 45 as upstream, 1 il2wasm's own.
 
 ### Changed
 
-- `System/Delegate.Mono.cs`: 158 lines added, 499 removed
+- `System/Delegate.Mono.cs`: 250 lines added, 485 removed
   - il2wasm: Mono's runtime half of Delegate, over the compiler's delegates (Calls.cs): the target at 12, the
+  - il2wasm: a lambda that captures nothing is a method of its class's singleton (`<>c`) under .NET, one that
   - il2wasm: a delegate of the type over the method's reflection thunk (the compiler makes such delegates for the
   - il2wasm: what a delegate CreateDelegate made calls (its Method and Target).
   - il2wasm: through the compiler's thunk for the delegate type's Invoke (Compiler/DynamicDelegates.cs)
-  - il2wasm: the method's reflection record entry, found from the delegate's function (the compiler keeps the
+  - il2wasm: what CoreCLR's argument check does for a parameter of a value type (called by the compiler's
+  - (and 2 more comments marked il2wasm in the file)
+- `System/Runtime/InteropServices/Marshal.Mono.cs`: 486 lines added, 23 removed
+  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
+  - il2wasm: a value type's size in memory, which is its size as other code sees it (its layout is the declared one);
+  - il2wasm: the native layout of a marshalled type, from its marshalling record (the compiler's
 - `System/Threading/ObjectHeader.Mono.cs`: 8 lines added, 440 removed
   - il2wasm: Mono reads its object header's sync word here (thin locks, hash codes). il2wasm's header is
-- `System/RuntimeType.Mono.cs`: 198 lines added, 131 removed
+- `System/Array.Mono.cs`: 297 lines added, 119 removed
+  - il2wasm: Mono's internal calls are implemented over il2wasm's arrays (header, length at 12, elements from 16;
+  - il2wasm's array layout: after the object header the length, then the elements from 16 (other ranks keep
+  - their lengths there and start their elements after them: Il2WasmArrays.Data)
+  - il2wasm: the references the elements hold are released (zeros alone would leave their objects for ever)
+  - il2wasm: the arrays themselves, not handles to local copies (a count taken and let go for each)
+  - il2wasm: the copies FastCopy does not do, by element type id (Il2WasmArrays.GetBoxed/SetBoxed): references
+  - (and 7 more comments marked il2wasm in the file)
+- `System/RuntimeType.Mono.cs`: 205 lines added, 135 removed
   - il2wasm: Mono's internal calls are implemented over the compiler's type tables (Il2Wasm.Runtime.TypeInfo, by type id).
   - il2wasm: an array type's constructor takes its lengths (as the runtime's array constructors do)
   - il2wasm: the module's one-dimensional array type of the element (rank 0: a vector), when the program has it
@@ -85,27 +147,21 @@ Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2
   - il2wasm: the members come from the compiler's reflection record for the type (Boundary/Meta.cs), which lists
   - il2wasm: the name ToString shows (generic arguments by their names)
   - (and 2 more comments marked il2wasm in the file)
-- `System/Array.Mono.cs`: 200 lines added, 103 removed
-  - il2wasm: Mono's internal calls are implemented over il2wasm's arrays (header, length at 12, elements from 16;
-  - il2wasm's array layout: after the object header the length, then the elements from 16 (other ranks keep
-  - their lengths there and start their elements after them: Il2WasmArrays.Data)
-  - il2wasm: the references the elements hold are released (zeros alone would leave their objects for ever)
-  - il2wasm: the copies FastCopy does not do, by element type id (Il2WasmArrays.GetBoxed/SetBoxed): references
-  - il2wasm: one-dimensional arrays of a type the program makes arrays of (TypeInfo.ArrayOf)
-  - (and 2 more comments marked il2wasm in the file)
-- `System/Threading/Monitor.Mono.cs`: 196 lines added, 92 removed
+- `System/GC.Mono.cs`: 274 lines added, 63 removed
+  - il2wasm: no collector; counting frees objects as they become unreachable. A "collection" here finds nothing
+  - il2wasm: no collector; counting frees objects as they become unreachable
+  - il2wasm: no collector; counting frees objects as they become unreachable
+  - il2wasm: no collector; counting frees objects as they become unreachable
+  - il2wasm: no collector; counting frees objects as they become unreachable
+  - il2wasm: the bytes of the objects the thread has made, as .NET's (an object's size is il2wasm's own)
+  - (and 13 more comments marked il2wasm in the file)
+- `System/Threading/Monitor.Mono.cs`: 202 lines added, 92 removed
   - il2wasm: Mono's runtime half of Monitor. An object's lock state lives in a table in linear memory keyed by the
   - object's address (il2wasm's object header has no sync word), under the runtime lock. A thread that has to wait
   - sleeps on the runtime's generation counter (Il2Wasm.Runtime.Threads), which every exit and pulse bumps; the engine
 - `System/MulticastDelegate.Mono.cs`: 6 lines added, 260 removed
   - il2wasm: Mono's runtime half of MulticastDelegate. Combining, removing and listing are Delegate's
-- `System/Threading/Thread.Mono.cs`: 67 lines added, 143 removed
-  - il2wasm: Mono's runtime half of Thread, over il2wasm's threads (section 4.5): a thread is a worker instance of the
-  - module on the shared memory, started by the engine's thread_spawn import (Il2Wasm.Runtime.Threads). Mono's internal
-  - il2wasm's state: the worker's stack and thread-local block, its id, and _run (0 unstarted, 1 running,
-  - Called from the worker (Il2Wasm.Runtime.Threads.Run)
-  - The worker side: the thread becomes current there (Il2Wasm.Runtime.Threads.Run).
-- `System/Reflection/RuntimeMethodInfo.Mono.cs`: 144 lines added, 45 removed
+- `System/Reflection/RuntimeMethodInfo.Mono.cs`: 193 lines added, 48 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: from the compiler's reflection record (Boundary/Meta.cs); a constructor's handle is odd
   - il2wasm: a method of the compiler's reflection record (its entry's address).
@@ -113,23 +169,43 @@ Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2
   - il2wasm: the records do not link overrides to the methods they override
   - il2wasm: a method entry's generic blob (Compiler/Reflection.cs): 0, a definition [1, n, parameters...,
   - (and 2 more comments marked il2wasm in the file)
-- `System/Reflection/RuntimeAssembly.cs`: 119 lines added, 50 removed
+- `System/Threading/Thread.Mono.cs`: 70 lines added, 144 removed
+  - il2wasm: Mono's runtime half of Thread, over il2wasm's threads (section 4.5): a thread is a worker instance of the
+  - module on the shared memory, started by the engine's thread_spawn import (Il2Wasm.Runtime.Threads). Mono's internal
+  - il2wasm's state: the worker's stack and thread-local block, its id, and _run (0 unstarted, 1 running,
+  - Called from the worker (Il2Wasm.Runtime.Threads.Run)
+  - The worker side: the thread becomes current there (Il2Wasm.Runtime.Threads.Run).
+- `System/Reflection/RuntimeAssembly.cs`: 142 lines added, 50 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
+  - il2wasm: the resource's bytes, expanded for this stream (ManifestResource): freed when it is disposed, or
   - il2wasm: an assembly is its index in the compiler's assembly table (Compiler/Reflection.cs): one object each
   - il2wasm: the module's table of manifest resources
   - il2wasm: the assembly's name without its version, culture and key.
   - il2wasm: this assembly's manifest resource of the name (case-sensitive, as the runtime's), from
-  - il2wasm: the types visible outside the assembly, in GetTypes' order
-  - (and 3 more comments marked il2wasm in the file)
-- `System/Threading/Interlocked.Mono.cs`: 95 lines added, 63 removed
+  - (and 4 more comments marked il2wasm in the file)
+- `System/Threading/Interlocked.Mono.cs`: 127 lines added, 62 removed
   - il2wasm: Mono's internal calls of Interlocked, as the threads proposal's atomic instructions (Il2Wasm.Runtime.Atomic).
+- `System/ValueType.cs`: 138 lines added, 27 removed
+  - il2wasm: Mono's internal calls are implemented over the compiler's type tables (Il2Wasm.Runtime.TypeInfo, by type id).
+  - il2wasm: as CoreCLR's CanCompareBits: a value with no reference, float, overriding or padding is compared by its
+  - il2wasm: as .NET, the first field that decides is hashed: a reference that is not null by its object, a float by
+- `System/Runtime/DependentHandle.cs`: 106 lines added, 42 removed
+  - il2wasm (2026-11-22; before, Mono's Ephemeron[] with the key counted: a ConditionalWeakTable kept every key
+  - destroyed (its last reference goes: Il2Wasm.Runtime.ObjectMarks.OnDestroy, before its finalizer, as .NET clears
+- `System/Reflection/CustomAttribute.cs`: 69 lines added, 26 removed
+  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
+  - il2wasm: the runtime's own providers
+  - il2wasm: [Extension], which the C# compiler puts on an extension method (a flag of its record)
+  - il2wasm: where the compiler's reflection record keeps a provider's attributes.
+  - il2wasm: the data of the attributes the program keeps (Lower/AttributeData.cs)
+  - il2wasm: CoreCLR reads an attribute class's own [AttributeUsage] only (CustomAttribute.GetAttributeUsage looks at the class itself): a class
 - `System/Diagnostics/StackTrace.Mono.cs`: 66 lines added, 15 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: an exception's frames, from its trace's text ("   at M in file:line N"): the file and line, and the
   - il2wasm: the frames of the calling code, innermost first, without those of StackTrace and
   - il2wasm: ToString(TraceFormat) (manifest substitution, through Rt.TraceText): the frames as an
   - il2wasm: the stack as the engine gives it (Rt.CurrentTrace), read once
-- `System/Runtime/InteropServices/GCHandle.Mono.cs`: 69 lines added, 8 removed
+- `System/Runtime/InteropServices/GCHandle.Mono.cs`: 71 lines added, 8 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: a handle is the address of a slot [target address, kind] (4-aligned, so bit 0 can mark pinned ones).
   - destroyed (Il2Wasm.Runtime.ObjectMarks). A handle is global (any thread may read it, as a static field): its
@@ -137,39 +213,31 @@ Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2
   - il2wasm: computed in WASM (SPEC 7.3): what WASM defines exactly is an instruction, the rest is portable code (CMath).
 - `System/MathF.Mono.cs`: 26 lines added, 48 removed
   - il2wasm: computed in WASM (SPEC 7.3): what WASM defines exactly is an instruction, the rest is portable code (CMath).
-- `System/GC.Mono.cs`: 40 lines added, 33 removed
-  - il2wasm: no collector; counting frees objects as they become unreachable
-  - il2wasm: no collector; counting frees objects as they become unreachable
-  - il2wasm: no collector; counting frees objects as they become unreachable
-  - il2wasm: no collector; counting frees objects as they become unreachable
-  - il2wasm: no collector; counting frees objects as they become unreachable
-  - il2wasm: no collector; counting frees objects as they become unreachable
-  - (and 10 more comments marked il2wasm in the file)
-- `System/Runtime/CompilerServices/RuntimeHelpers.Mono.cs`: 38 lines added, 24 removed
-  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
-  - il2wasm: a zeroed object (a value type's box) of the type's size; the type must be one the program
-  - il2wasm: a box of the value at target (as Array.GetValue boxes an element: Boundary/Arrays.cs)
-- `System/Reflection/CustomAttribute.cs`: 51 lines added, 9 removed
-  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
-  - il2wasm: the runtime's own providers
-  - il2wasm: [Extension], which the C# compiler puts on an extension method (a flag of its record)
-  - il2wasm: where the compiler's reflection record keeps a provider's attributes.
-- `System/Reflection/RuntimeFieldInfo.cs`: 41 lines added, 18 removed
+- `System/Reflection/RuntimeFieldInfo.cs`: 50 lines added, 18 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: a field of the compiler's reflection record (its entry's address).
   - il2wasm: member objects are made per lookup (CoreCLR caches one per member and reflected type), so two of
-- `System/Reflection/RuntimePropertyInfo.cs`: 45 lines added, 11 removed
+  - il2wasm: a literal's thunk gives its constant (an enum's boxed as the enum); the raw value is the underlying type's
+- `System/Runtime/CompilerServices/RuntimeHelpers.Mono.cs`: 42 lines added, 26 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
-  - il2wasm: from the compiler's reflection record; the accessors are the record's methods get_/set_
-  - il2wasm: member objects are made per lookup (CoreCLR caches one per member and reflected type), so two of
+  - il2wasm: a zeroed object (a value type's box) of the type's size; the type must be one the program
+  - il2wasm: a box of the value at target (as Array.GetValue boxes an element: Boundary/Arrays.cs)
 - `System/RuntimeTypeHandle.cs`: 20 lines added, 36 removed
   - il2wasm: Mono's internal calls are implemented over the compiler's type tables (Il2Wasm.Runtime.TypeInfo, by type id).
-- `System/Runtime/InteropServices/Marshal.Mono.cs`: 28 lines added, 23 removed
-  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
-  - il2wasm: a value type's size in memory, which is its size as other code sees it (its layout is the declared one);
+- `System/Exception.Mono.cs`: 37 lines added, 12 removed
+  - il2wasm: the fields the shared Exception.cs uses, and the stack trace as text. The trace is captured when the
+  - catching frame (_stackTraceString), as .NET reports it (Il2Wasm.Runtime.Rt.OnThrow/OnCatch).
+  - il2wasm: the method that threw, which a trace leaves out when it is hidden (ThrowHelper's), as .NET's
+  - il2wasm: traces are text (Boundary/Runtime.cs): ExceptionDispatchInfo keeps the trace so far, and a
 - `System/Enum.Mono.cs`: 41 lines added, 7 removed
   - il2wasm: Mono's internal calls are implemented over the compiler's type tables (Il2Wasm.Runtime.TypeInfo, by type id).
   - il2wasm: [Flags] is in the compiler's table of the enum (no attribute reflection)
+- `System/Reflection/RuntimePropertyInfo.cs`: 36 lines added, 11 removed
+  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
+  - il2wasm: from the compiler's reflection record; the accessors are the record's methods get_/set_
+  - il2wasm: member objects are made per lookup (CoreCLR caches one per member and reflected type), so two of
+- `System/Buffer.Mono.cs`: 37 lines added, 9 removed
+  - Non-blittable memmove. il2wasm: the copies count; the overwritten references are released (all
 - `System/Runtime/Loader/AssemblyLoadContext.Mono.cs`: 14 lines added, 32 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: no native context (nothing is loaded at run time; GetLoadContext answers Default)
@@ -180,13 +248,6 @@ Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2
   - il2wasm: the frame's method as a trace writes it ("Program.A()"); GetMethod() is null.
   - il2wasm: the stack as the engine gives it (Rt.CurrentTrace), without this class's own frames
   - il2wasm: traces are text (Exception.StackTrace), not frames: a StackTrace of the current thread has
-- `System/Buffer.Mono.cs`: 35 lines added, 9 removed
-  - Non-blittable memmove. il2wasm: the copies count; the overwritten references are released (all
-- `System/Exception.Mono.cs`: 31 lines added, 12 removed
-  - il2wasm: the fields the shared Exception.cs uses, and the stack trace as text. The trace is captured when the
-  - catching frame (_stackTraceString), as .NET reports it (Il2Wasm.Runtime.Rt.OnThrow/OnCatch).
-  - il2wasm: the method that threw, which a trace leaves out when it is hidden (ThrowHelper's), as .NET's
-  - il2wasm: traces are text (Boundary/Runtime.cs): ExceptionDispatchInfo keeps the trace so far, and a
 - `System/Reflection/Emit/DynamicMethod.Mono.cs`: 35 lines added, 8 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: the arguments checked and converted as for any method, then the interpreter
@@ -196,12 +257,17 @@ Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2
 - `System/Reflection/RuntimeModule.cs`: 17 lines added, 25 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: the module's assembly's types
-- `System/Collections/Generic/EqualityComparer.Mono.cs`: 8 lines added, 27 removed
-  - il2wasm: the comparer type is chosen when T is known (each instantiation is compiled on its own)
-- `System/Object.Mono.cs`: 33 lines added, 2 removed
+- `System/Reflection/Assembly.Mono.cs`: 29 lines added, 10 removed
+  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
+  - il2wasm: no stack walk over assemblies: the program's (callers in a library calling back are not told apart)
+  - il2wasm: the assemblies are those in the compiler's table (Compiler/Reflection.cs), all loaded from the start: the one
+  - il2wasm: a type of the assembly by its full name (nested types with '+')
+- `System/Object.Mono.cs`: 36 lines added, 2 removed
   - il2wasm: Mono's internal calls are implemented over the compiler's type tables (Il2Wasm.Runtime.TypeInfo, by type id).
   - il2wasm: a copy of an object (the IL interpreter's copies of value-type values)
   - il2wasm: a new object of the same type with the same contents; the references it copies are counted
+- `System/Collections/Generic/EqualityComparer.Mono.cs`: 8 lines added, 27 removed
+  - il2wasm: the comparer type is chosen when T is known (each instantiation is compiled on its own)
 - `System/Environment.Mono.cs`: 17 lines added, 17 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: kept for the engine to read; there is no process to exit
@@ -210,34 +276,35 @@ Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: an event is its accessors from the compiler's metadata (RuntimeType.GetEvents_internal pairs them)
   - il2wasm: member objects are made per lookup (CoreCLR caches one per member and reflected type), so two of
-- `System/Reflection/Assembly.Mono.cs`: 17 lines added, 10 removed
-  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
-  - il2wasm: no stack walk over assemblies: the program's (callers in a library calling back are not told apart)
-  - il2wasm: a type of the assembly by its full name (nested types with '+')
-- `System/ValueType.cs`: 22 lines added, 4 removed
-  - il2wasm: Mono's internal calls are implemented over the compiler's type tables (Il2Wasm.Runtime.TypeInfo, by type id).
-  - il2wasm: the bytes of the value (FNV-1a); fields holding references are not visited yet
-  - il2wasm: the values compare by their bytes; fields holding references are compared by identity yet
 - `System/Reflection/Emit/RuntimeModuleBuilder.Mono.cs`: 10 lines added, 14 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/Collections/Generic/Comparer.Mono.cs`: 7 lines added, 16 removed
   - il2wasm: the comparer type is chosen when T is known (each instantiation is compiled on its own)
-- `System/Reflection/RuntimeParameterInfo.cs`: 15 lines added, 4 removed
+- `System/Reflection/RuntimeParameterInfo.cs`: 18 lines added, 4 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
+  - il2wasm: the parameter's attributes in the compiler's reflection record (count, list).
   - il2wasm: the required modifiers C# emits that the records know: an init accessor's modreq(IsExternalInit)
+- `System/Diagnostics/Debugger.cs`: 8 lines added, 10 removed
+  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
+- `System/Runtime/GCSettings.Mono.cs`: 8 lines added, 10 removed
+  - il2wasm: the modes as .NET's workstation collector keeps them (Interactive at first; NoGCRegion while one is
+  - il2wasm: CompactOnce lasts until the next full blocking collection, as on .NET
+- `System/Reflection/FieldInfo.Mono.cs`: 12 lines added, 4 removed
+  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/ArgIterator.cs`: 7 lines added, 8 removed
+  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
+- `System/Runtime/InteropServices/NativeLibrary.Mono.cs`: 7 lines added, 8 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/RuntimeFieldHandle.cs`: 7 lines added, 8 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/RuntimeMethodHandle.cs`: 7 lines added, 8 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
-- `System/Runtime/InteropServices/NativeLibrary.Mono.cs`: 7 lines added, 8 removed
+- `System/TypedReference.Mono.cs`: 11 lines added, 4 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
+  - il2wasm: the referenced value as an object, as an array element is (Il2WasmArrays.BoxAt); _type is the type's id
 - `System/String.Mono.cs`: 7 lines added, 6 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
   - il2wasm: a new string of `length` chars, zeroed, with its terminator
-- `System/Diagnostics/Debugger.cs`: 6 lines added, 6 removed
-  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/Reflection/Metadata/MetadataUpdater.cs`: 6 lines added, 6 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/Reflection/Emit/RuntimeAssemblyBuilder.Mono.cs`: 6 lines added, 5 removed
@@ -254,8 +321,6 @@ Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/Reflection/Emit/SignatureHelper.cs`: 5 lines added, 4 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
-- `System/Reflection/FieldInfo.Mono.cs`: 5 lines added, 4 removed
-  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/Reflection/Emit/CustomAttributeBuilder.Mono.cs`: 4 lines added, 2 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/Reflection/Emit/RuntimeEnumBuilder.Mono.cs`: 4 lines added, 2 removed
@@ -267,8 +332,6 @@ Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2
 - `System/Reflection/MethodBase.Mono.cs`: 4 lines added, 2 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/Reflection/RuntimeCustomAttributeData.cs`: 4 lines added, 2 removed
-  - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
-- `System/TypedReference.Mono.cs`: 4 lines added, 2 removed
   - il2wasm: Mono's internal calls are implemented over il2wasm's runtime; those it has no equivalent for yet throw
 - `System/Reflection/Emit/RuntimeILGenerator.Mono.cs`: 5 lines added, 0 removed
   - il2wasm: what the interpreter runs (DynamicMethod.Interpreter.cs)
@@ -283,4 +346,4 @@ Mono's runtime-specific files (`src/mono/System.Private.CoreLib/src`), which il2
 
 ### As upstream
 
-`Mono/HotReload.cs`, `Mono/RuntimeStructs.cs`, `Mono/SafeGPtrArrayHandle.cs`, `System/Attribute.Mono.cs`, `System/IO/FileLoadException.Mono.cs`, `System/ModuleHandle.cs`, `System/Nullable.Mono.cs`, `System/Reflection/ConstructorInvoker.Mono.cs`, `System/Reflection/Emit/ConstructorOnTypeBuilderInstantiation.Mono.cs`, `System/Reflection/Emit/DynamicILInfo.cs`, `System/Reflection/Emit/FieldOnTypeBuilderInstantiation.Mono.cs`, `System/Reflection/Emit/MethodOnTypeBuilderInstantiation.Mono.cs`, `System/Reflection/Emit/MonoArrayMethod.cs`, `System/Reflection/Emit/RuntimeConstructorBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeEventBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeFieldBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeGenericTypeParameterBuilder.cs`, `System/Reflection/Emit/RuntimeLocalBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeMethodBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeParameterBuilder.Mono.cs`, `System/Reflection/Emit/RuntimePropertyBuilder.Mono.cs`, `System/Reflection/Emit/SymbolType.Mono.cs`, `System/Reflection/Emit/TypeBuilderInstantiation.Mono.cs`, `System/Reflection/Emit/UnmanagedMarshal.cs`, `System/Reflection/MemberInfo.Mono.cs`, `System/Reflection/Metadata/AssemblyExtensions.cs`, `System/Reflection/MethodBaseInvoker.Mono.cs`, `System/Reflection/MethodInvoker.Mono.cs`, `System/Reflection/ModifiedType.Mono.cs`, `System/Reflection/RuntimeExceptionHandlingClause.cs`, `System/Reflection/RuntimeLocalVariableInfo.cs`, `System/Reflection/RuntimeMethodBody.cs`, `System/Reflection/TypeNameResolver.Mono.cs`, `System/RuntimeArgumentHandle.cs`, `System/Runtime/CompilerServices/JitHelpers.cs`, `System/Runtime/ControlledExecution.Mono.cs`, `System/Runtime/DependentHandle.cs`, `System/Runtime/GCFrameRegistration.Mono.cs`, `System/Runtime/GCSettings.Mono.cs`, `System/Runtime/InteropServices/MarshalAsAttribute.Mono.cs`, `System/Runtime/InteropServices/SafeHandle.Mono.cs`, `System/Runtime/JitInfo.Mono.cs`, `System/Threading/ManagedThreadId.Mono.cs`, `System/TypeIdentifier.cs`, `System/TypeLoadException.Mono.cs`, `System/TypeSpec.cs`, `System/__ComObject.cs`
+`Mono/HotReload.cs`, `Mono/RuntimeStructs.cs`, `Mono/SafeGPtrArrayHandle.cs`, `System/Attribute.Mono.cs`, `System/IO/FileLoadException.Mono.cs`, `System/ModuleHandle.cs`, `System/Nullable.Mono.cs`, `System/Reflection/ConstructorInvoker.Mono.cs`, `System/Reflection/Emit/ConstructorOnTypeBuilderInstantiation.Mono.cs`, `System/Reflection/Emit/DynamicILInfo.cs`, `System/Reflection/Emit/FieldOnTypeBuilderInstantiation.Mono.cs`, `System/Reflection/Emit/MethodOnTypeBuilderInstantiation.Mono.cs`, `System/Reflection/Emit/MonoArrayMethod.cs`, `System/Reflection/Emit/RuntimeConstructorBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeEventBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeFieldBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeGenericTypeParameterBuilder.cs`, `System/Reflection/Emit/RuntimeLocalBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeMethodBuilder.Mono.cs`, `System/Reflection/Emit/RuntimeParameterBuilder.Mono.cs`, `System/Reflection/Emit/RuntimePropertyBuilder.Mono.cs`, `System/Reflection/Emit/SymbolType.Mono.cs`, `System/Reflection/Emit/TypeBuilderInstantiation.Mono.cs`, `System/Reflection/Emit/UnmanagedMarshal.cs`, `System/Reflection/MemberInfo.Mono.cs`, `System/Reflection/Metadata/AssemblyExtensions.cs`, `System/Reflection/MethodBaseInvoker.Mono.cs`, `System/Reflection/MethodInvoker.Mono.cs`, `System/Reflection/ModifiedType.Mono.cs`, `System/Reflection/RuntimeExceptionHandlingClause.cs`, `System/Reflection/RuntimeLocalVariableInfo.cs`, `System/Reflection/RuntimeMethodBody.cs`, `System/Reflection/TypeNameResolver.Mono.cs`, `System/Runtime/CompilerServices/JitHelpers.cs`, `System/Runtime/ControlledExecution.Mono.cs`, `System/Runtime/GCFrameRegistration.Mono.cs`, `System/Runtime/InteropServices/MarshalAsAttribute.Mono.cs`, `System/Runtime/InteropServices/SafeHandle.Mono.cs`, `System/Runtime/JitInfo.Mono.cs`, `System/RuntimeArgumentHandle.cs`, `System/Threading/ManagedThreadId.Mono.cs`, `System/TypeIdentifier.cs`, `System/TypeLoadException.Mono.cs`, `System/TypeSpec.cs`, `System/__ComObject.cs`

@@ -9,5 +9,7 @@ export default function ({ memory, exports }) {
     },
     add: (a, b) => a + b,
     fire: (id) => exports().page_event(id),
+    // (an event from the host's own loop: the export is called after the call into the module has returned)
+    after: (id, ms) => { setTimeout(() => exports().page_later(id), ms); },
   };
 }

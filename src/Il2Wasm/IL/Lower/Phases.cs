@@ -153,13 +153,19 @@ public sealed partial class IlCompiler : IReachHost
         foreach (var t in module.GetAllTypes())
         {
             if (t.HasInstantiation) continue;
-            foreach (var m in t.GetMethods())
-            {
-                if (m is not EcmaMethod em || !m.Signature.IsStatic || m.HasInstantiation) continue;
-                if (em.GetDecodedCustomAttribute("System.Runtime.InteropServices", "UnmanagedCallersOnlyAttribute") is not { } a) continue;
-                if (a.NamedArguments.FirstOrDefault(x => x.Name == "EntryPoint").Value is not string name) continue;
-                yield return (name, m);
-            }
+            foreach (var x in ExportMethodsOf(t)) yield return x;
+        }
+    }
+
+    /// <summary>The [UnmanagedCallersOnly(EntryPoint = ...)] methods of one type.</summary>
+    static IEnumerable<(string Name, MethodDesc Method)> ExportMethodsOf(TypeDesc t)
+    {
+        foreach (var m in t.GetMethods())
+        {
+            if (m is not EcmaMethod em || !m.Signature.IsStatic || m.HasInstantiation) continue;
+            if (em.GetDecodedCustomAttribute("System.Runtime.InteropServices", "UnmanagedCallersOnlyAttribute") is not { } a) continue;
+            if (a.NamedArguments.FirstOrDefault(x => x.Name == "EntryPoint").Value is not string name) continue;
+            yield return (name, m);
         }
     }
 }

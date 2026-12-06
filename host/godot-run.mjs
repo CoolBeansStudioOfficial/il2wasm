@@ -4,10 +4,12 @@ import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { il2wasmImports, threadImports } from './engine.mjs';
 import { startIo } from './http.mjs';
 import { GodotStub } from './godot.mjs';
+import { memoryLimits } from './web/il2wasm-web.mjs';
 
 const [file, api, scriptPath, nodeClass, logFile] = process.argv.slice(2);
-const module = new WebAssembly.Module(readFileSync(file));
-const memory = new WebAssembly.Memory({ initial: 256, maximum: 16384, shared: true });
+const bytes = readFileSync(file);
+const module = new WebAssembly.Module(bytes);
+const memory = new WebAssembly.Memory({ initial: 256, maximum: 16384, shared: memoryLimits(bytes).shared }); // (shared or not, as the module declares)
 const lines = [];
 const out = {
   write: (s) => writeSync(1, s),

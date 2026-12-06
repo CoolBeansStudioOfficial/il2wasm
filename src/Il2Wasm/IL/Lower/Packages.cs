@@ -48,4 +48,15 @@ public sealed partial class IlCompiler
 
     /// <summary>Whether the program has any export (a library with none has no roots).</summary>
     public bool HasExports(MethodDesc? entry) => ExportModulesOf(entry).Any(m => ExportMethods(m).Any());
+
+    /// <summary>Every export of the module: the program's and its packages' (ExportModulesOf), then the core library's own in a
+    /// build with one thread: Il2Wasm.Runtime.EventLoop's, which the host's event loop calls on a page (il2wasm_timers,
+    /// il2wasm_work, il2wasm_host_complete: Boundary/EventLoop.cs). Not in a build with threads, whose timer thread, workers
+    /// and pump do that work.</summary>
+    internal IEnumerable<(string Name, MethodDesc Method)> AllExports(MethodDesc? entry)
+    {
+        foreach (var em in ExportModulesOf(entry)) foreach (var x in ExportMethods(em)) yield return x;
+        if (NoThreads && _ctx.SystemModule.GetType("Il2Wasm.Runtime"u8, "EventLoop"u8, throwIfNotFound: false) is MetadataType loop)
+            foreach (var x in ExportMethodsOf(loop)) yield return x;
+    }
 }

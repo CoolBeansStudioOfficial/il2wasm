@@ -17,7 +17,7 @@
 //     and keeps nothing of, which is the paths its command line names (an argument that is no option and no
 //     `name=value`; those under it; those in an `@file` of arguments), and the paths it wrote.
 // A snapshot is never taken of a module that started a thread (a thread's stack is not in memory: section 7.2), has
-// a file or directory open, moved its working directory, or uses HTTP (the host's side of those is not in memory).
+// a file or directory open, moved its working directory, or uses HTTP or a WebSocket (the host's side of those is not in memory).
 // After a run on a snapshot the file is written again only when the module read files the snapshot did not cover
 // (a library the earlier programs did not need); otherwise every build starts from the same state.
 // What is written is the memory as the entry left it, the last build's own leftovers with the libraries: after a
@@ -152,7 +152,7 @@ export function openSnapshot(file, moduleBytes, programArgs) {
       // (IL2WASM_SNAPSHOT_KEEP=1: a snapshot that holds is never written again)
       if (restored && process.env.IL2WASM_SNAPSHOT_KEEP === '1') { why(`not written again (IL2WASM_SNAPSHOT_KEEP): ${fresh.length} paths it does not cover were read`); return; }
       const no = state.failed ? 'the entry failed' : state.result !== 0 && state.result !== undefined ? `the entry returned ${state.result}` : state.threads ? 'the module started a thread'
-        : state.io ? 'the module uses HTTP' : open !== 0 ? 'a file is open' : unsafe;
+        : state.io ? 'the module uses HTTP or a WebSocket' : open !== 0 ? 'a file is open' : unsafe;
       if (no) { why(`not written: ${no}`); return; }
       const t0 = performance.now();
       const u8 = new Uint8Array(memory.buffer), pages = u8.length / PAGE;

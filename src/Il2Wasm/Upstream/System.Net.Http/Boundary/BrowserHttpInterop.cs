@@ -1,8 +1,9 @@
 // il2wasm: the boundary of .NET's browser HTTP handler (upstream BrowserHttpHandler, unchanged, calls this), over the
 // host's fetch (SPEC section 8) instead of the browser runtime's JavaScript interop: each JSImport is an import of
 // module il2wasm (http_*); a promise is a host operation (Il2Wasm.Runtime.HostOps) the host completes when its fetch
-// does. The controller is a handle of the host's. String arrays go as one block: a count, then each string's length
-// and its UTF-16 characters.
+// does, and a rejected one faults with the stock JSException (System.Runtime.InteropServices.JavaScript), whose message
+// is the JavaScript error's toString() as the browser runtime marshals it. The controller is a handle of the host's.
+// String arrays go as one block: a count, then each string's length and its UTF-16 characters.
 using System.Buffers;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices.JavaScript;
@@ -12,7 +13,8 @@ using Il2Wasm.Runtime;
 
 namespace System.Runtime.InteropServices.JavaScript
 {
-    /// <summary>A host object (the fetch controller): its handle.</summary>
+    /// <summary>A host object (the fetch controller): its handle. (The stock JSObject proxies the browser runtime's
+    /// objects; this one is the library's own, as no other code sees it.)</summary>
     internal sealed class JSObject : IDisposable
     {
         internal readonly int Handle;
@@ -26,13 +28,16 @@ namespace System.Runtime.InteropServices.JavaScript
         }
     }
 
-    /// <summary>An error the host's script reported (as the browser runtime's JSException).</summary>
-    internal sealed class JSException(string message) : Exception(message);
-
     internal static class CancelablePromise
     {
-        /// <summary>(The controller is aborted with it: the host's operation then completes with an AbortError.)</summary>
-        public static void CancelPromise(Task promise) { }
+        /// <summary>As the browser runtime's: a pending promise is rejected with "Error: OperationCanceledException"; a
+        /// completed one is left as it is; a task that is no promise is an error.</summary>
+        public static void CancelPromise(Task promise)
+        {
+            if (promise.IsCompleted) return;
+            if (!HostOps.Cancel(promise, "Error: OperationCanceledException") && !promise.IsCompleted)
+                throw new InvalidOperationException("Expected Task converted from JS Promise");
+        }
     }
 }
 
@@ -46,10 +51,18 @@ namespace System.Net.Http
             [Import("il2wasm", "http_abort")] public static extern void Abort(int controller);
             [Import("il2wasm", "http_dispose")] public static extern void Dispose(int controller);
             /// <summary>Starts the fetch (operation op): the uri, the headers' and the options' names and values (string
-            /// blocks; an option value is its text), and the body (null: none).</summary>
-            [Import("il2wasm", "http_fetch")] public static extern void Fetch(int controller, int op, char* uri, int uriLength, char* block, int blockLength, byte* body, int bodyLength);
+            /// blocks; an option value is its JavaScript type's letter and its text), and the body (bodyLength -1: none;
+            /// -2: streamed, through StreamWrite and StreamClose). 0, or minus 1 + the length of what it threw (in err).</summary>
+            [Import("il2wasm", "http_fetch")] public static extern int Fetch(int controller, int op, char* uri, int uriLength, char* block, int blockLength, byte* body, int bodyLength, char* err, int errSize);
+            /// <summary>Writes the part of a streamed body (operation op; the bytes are copied at once).</summary>
+            [Import("il2wasm", "http_stream_write")] public static extern void StreamWrite(int controller, int op, byte* buffer, int length);
+            /// <summary>Ends a streamed body (operation op).</summary>
+            [Import("il2wasm", "http_stream_close")] public static extern void StreamClose(int controller, int op);
+            /// <summary>Whether the host's fetch takes a streamed body (the browser runtime's test).</summary>
+            [Import("il2wasm", "http_supports_streaming_request")] public static extern int SupportsStreamingRequest();
+            [Import("il2wasm", "http_supports_streaming_response")] public static extern int SupportsStreamingResponse();
             [Import("il2wasm", "http_status")] public static extern int Status(int controller);
-            /// <summary>The response's type (basic, cors, opaque...) into the buffer: its length in characters.</summary>
+            /// <summary>The response's type (basic, cors, opaque...) into the buffer: its length in characters (-1: none).</summary>
             [Import("il2wasm", "http_type")] public static extern int Type(int controller, char* buffer, int size);
             /// <summary>The response's headers as a string block (names then values) into the buffer: its length in characters.</summary>
             [Import("il2wasm", "http_headers")] public static extern int Headers(int controller, char* buffer, int size);
@@ -64,25 +77,41 @@ namespace System.Net.Http
 
         internal static void Dispose(int handle) => Host.Dispose(handle);
 
-        // (a response streams; a request's body goes at once)
-        public static bool SupportsStreamingRequest() => false;
-        public static bool SupportsStreamingResponse() => true;
+        public static bool SupportsStreamingRequest() => Host.SupportsStreamingRequest() != 0;
+        public static bool SupportsStreamingResponse() => Host.SupportsStreamingResponse() != 0;
 
         public static JSObject CreateController() => new JSObject(Host.CreateController());
 
         public static void Abort(JSObject httpController) => Host.Abort(httpController.Handle);
 
-        public static Task TransformStreamWriteUnsafe(JSObject httpController, ReadOnlyMemory<byte> buffer, MemoryHandle handle) => throw new PlatformNotSupportedException();
+        public static Task TransformStreamWriteUnsafe(JSObject httpController, ReadOnlyMemory<byte> buffer, MemoryHandle handle)
+        {
+            int op = Promise(out var task);
+            Host.StreamWrite(httpController.Handle, op, (byte*)handle.Pointer, buffer.Length);
+            return task;
+        }
 
-        public static Task TransformStreamClose(JSObject httpController) => throw new PlatformNotSupportedException();
+        public static Task TransformStreamClose(JSObject httpController)
+        {
+            int op = Promise(out var task);
+            Host.StreamClose(httpController.Handle, op);
+            return task;
+        }
 
         public static int GetResponseStatus(JSObject httpController) => Host.Status(httpController.Handle);
 
-        public static string GetResponseType(JSObject httpController)
+        public static string? GetResponseType(JSObject httpController)
         {
             char* b = stackalloc char[64];
             int n = Host.Type(httpController.Handle, b, 64);
-            return new string(b, 0, Math.Min(n, 64));
+            if (n < 0) return null;
+            if (n > 64)
+            {
+                var s = new string('\0', n);
+                fixed (char* p = s) Host.Type(httpController.Handle, p, n);
+                return s;
+            }
+            return new string(b, 0, n);
         }
 
         public static void GetResponseHeaders(JSObject httpController, HttpHeaders resposeHeaders, HttpHeaders contentHeaders)
@@ -107,7 +136,7 @@ namespace System.Net.Http
             => Start(httpController, uri, headerNames, headerValues, optionNames, optionValues, null, -1);
 
         public static Task FetchStream(JSObject httpController, string uri, string[] headerNames, string[] headerValues, string[] optionNames, object?[] optionValues)
-            => throw new PlatformNotSupportedException();
+            => Start(httpController, uri, headerNames, headerValues, optionNames, optionValues, null, -2);
 
         public static Task FetchBytes(JSObject httpController, string uri, string[] headerNames, string[] headerValues, string[] optionNames, object?[] optionValues, MemoryHandle pinBuffer, int bodyLength)
             => Start(httpController, uri, headerNames, headerValues, optionNames, optionValues, (byte*)pinBuffer.Pointer, bodyLength);
@@ -121,32 +150,44 @@ namespace System.Net.Http
             foreach (var h in headerValues) strings[k++] = h;
             strings[k++] = optionNames.Length.ToString(System.Globalization.CultureInfo.InvariantCulture);
             foreach (var o in optionNames) strings[k++] = o;
-            foreach (var o in optionValues) strings[k++] = o switch { null => "", bool b => b ? "true" : "false", _ => o.ToString() ?? "" };
+            // (each value tagged with its JavaScript type: s string, b boolean, d number, n null)
+            foreach (var o in optionValues) strings[k++] = o switch
+            {
+                null => "n",
+                bool b => b ? "btrue" : "bfalse",
+                string str => "s" + str,
+                IConvertible conv when o is not char && Type.GetTypeCode(o.GetType()) is >= TypeCode.SByte and <= TypeCode.Decimal => "d" + conv.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                _ => "s" + (o.ToString() ?? ""),
+            };
             char[] block = WriteBlock(strings);
-            int op = HostOps.Begin(out var task);
-            fixed (char* u = uri) fixed (char* bl = block) Host.Fetch(c.Handle, op, u, uri.Length, bl, block.Length, body, bodyLength);
-            return Translate(task);
+            int op = Promise(out var task);
+            const int ErrSize = 1024;
+            char* err = stackalloc char[ErrSize];
+            int r;
+            fixed (char* u = uri) fixed (char* bl = block) r = Host.Fetch(c.Handle, op, u, uri.Length, bl, block.Length, body, bodyLength, err, ErrSize);
+            if (r < 0)
+            {
+                HostOps.Forget(op);
+                throw new JSException(new string(err, 0, Math.Min(-r - 1, ErrSize)));
+            }
+            return task;
         }
 
-        /// <summary>A host operation's task as the browser runtime's promise: a host error is a JSException.</summary>
-        static async Task<int> Translate(Task<int> task)
-        {
-            try { return await task.ConfigureAwait(false); }
-            catch (HostOperationException e) { throw new JSException(e.Message); }
-        }
+        /// <summary>A host operation as the browser runtime's promise: a host error is a JSException.</summary>
+        static int Promise(out Task<int> task) => HostOps.Begin(out task, static m => new JSException(m));
 
         public static Task<int> GetStreamedResponseBytesUnsafe(JSObject jsController, Memory<byte> buffer, MemoryHandle handle)
         {
-            int op = HostOps.Begin(out var task);
+            int op = Promise(out var task);
             Host.StreamRead(jsController.Handle, op, (byte*)handle.Pointer, buffer.Length);
-            return Translate(task);
+            return task;
         }
 
         public static Task<int> GetResponseLength(JSObject fetchResponse)
         {
-            int op = HostOps.Begin(out var task);
+            int op = Promise(out var task);
             Host.BodyLength(fetchResponse.Handle, op);
-            return Translate(task);
+            return task;
         }
 
         public static int GetResponseBytes(JSObject fetchResponse, Span<byte> buffer)

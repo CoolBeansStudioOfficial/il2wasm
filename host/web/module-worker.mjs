@@ -6,11 +6,12 @@
 //
 // The control block (Int32 words), a slot of 8 words per pool worker: [state, sp, tls, id, arg, background]; state
 // 0 idle, 1 claimed by a spawner, 2 arguments written, 3 running, 4 not there yet.
+// The network (io, when the module uses it) is the page's I/O worker's control block (io-worker.mjs, host/io-core.mjs).
 import { webImports } from './il2wasm-web.mjs';
 import { vfsImports } from './vfs.mjs';
+import { netImports, ioCaller, completionImports } from '../io-core.mjs';
 
 const SLOT = 8;
-const never = new Int32Array(new SharedArrayBuffer(4));
 
 self.onmessage = (ev) => {
   const m = ev.data;
@@ -41,10 +42,12 @@ function setup(m, canWrite, fdBase) {
       out.writeError(`il2wasm threads: thread ${id} asked for, and all ${m.pool} workers of the pool are busy\n`);
       return -1;
     },
-    // (no HTTP in this host: the module's completion pump waits for completions that never come)
-    host_next_completion: () => { Atomics.wait(never, 0, 0); return 0; },
   };
-  const imports = { env: { memory }, il2wasm: webImports(module, () => memory, out, { args: m.args, env: m.env, epoch: m.epoch, fs: fs.imports, threads }) };
+  // the network: synchronous calls into the page's I/O worker (io-worker.mjs), whose completions the module's pump
+  // thread takes (host/io-core.mjs); a module without it imports none of this
+  let net;
+  if (m.io) { const call = ioCaller(m.io); net = { ...netImports(call), ...completionImports(m.io, () => memory, call) }; }
+  const imports = { env: { memory }, il2wasm: webImports(module, () => memory, out, { args: m.args, env: m.env, epoch: m.epoch, fs: fs.imports, threads, net }) };
   // any other import is an engine boundary this host does not have
   for (const imp of WebAssembly.Module.imports(module)) {
     if (imp.kind !== 'function') continue;

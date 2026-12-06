@@ -266,7 +266,17 @@ public sealed partial class IlCompiler
             Vlq(0);
         }
         var json = new StringBuilder("{\"version\":3,\"sources\":[");
-        for (int i = 0; i < _files.Count; i++) { if (i > 0) json.Append(','); json.Append(System.Text.Json.JsonSerializer.Serialize(_files[i].Replace('\\', '/'))); }
+        // (a file name as a JSON string, escaped as JsonSerializer escapes a string by default: JsonEncodedText uses the same
+        // default escaping without the reflection-based serializer, whose field setters (FieldInfo.SetValue) would otherwise
+        // be reached by il2wasm's own self-compile: docs/design/SHIFT-5.md 2.5. The serializer writes a lone surrogate as
+        // U+FFFD where JsonEncodedText throws, so the name goes through UTF-8 first, which replaces it the same way: the same
+        // text as the serializer's on 222,005 strings, lone surrogates included)
+        for (int i = 0; i < _files.Count; i++)
+        {
+            if (i > 0) json.Append(',');
+            string name = Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(_files[i].Replace('\\', '/')));
+            json.Append('"').Append(System.Text.Json.JsonEncodedText.Encode(name).ToString()).Append('"');
+        }
         json.Append("],\"names\":[],\"mappings\":\"").Append(sb).Append("\"}");
         return json.ToString();
     }

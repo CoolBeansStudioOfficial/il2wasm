@@ -9,6 +9,7 @@
          Il2WasmFramework      the framework directory (default: this repository's artifacts/framework)
          Il2WasmOutput         the module (default: $(PublishDir)$(AssemblyName).wasm)
          Il2WasmChecked        true: the checked build
+         Il2WasmNoThreads      true: a module with one thread (a page's main thread without workers: host/README.md)
          Il2WasmMaxPages       the module's largest memory in 64 KiB pages
          Il2WasmKeepMetadata   assemblies or types whose metadata is kept whole (semicolon-separated)
          Il2WasmSourceMapUrl   the sourceMappingURL the module names
@@ -25,6 +26,7 @@
       <_Il2WasmOutput Condition="'$(_Il2WasmOutput)' == ''">$(PublishDir)$(AssemblyName).wasm</_Il2WasmOutput>
       <_Il2WasmArgs>&quot;$(TargetPath)&quot; -o &quot;$(_Il2WasmOutput)&quot; --framework &quot;$(Il2WasmFramework)&quot;</_Il2WasmArgs>
       <_Il2WasmArgs Condition="'$(Il2WasmChecked)' == 'true'">$(_Il2WasmArgs) --checked</_Il2WasmArgs>
+      <_Il2WasmArgs Condition="'$(Il2WasmNoThreads)' == 'true'">$(_Il2WasmArgs) --no-threads</_Il2WasmArgs>
       <_Il2WasmArgs Condition="'$(Il2WasmStateExports)' == 'true'">$(_Il2WasmArgs) --state-exports</_Il2WasmArgs>
       <_Il2WasmArgs Condition="'$(Il2WasmMaxPages)' != ''">$(_Il2WasmArgs) --max-pages $(Il2WasmMaxPages)</_Il2WasmArgs>
       <_Il2WasmArgs Condition="'$(Il2WasmSourceMapUrl)' != ''">$(_Il2WasmArgs) --source-map-url &quot;$(Il2WasmSourceMapUrl)&quot;</_Il2WasmArgs>

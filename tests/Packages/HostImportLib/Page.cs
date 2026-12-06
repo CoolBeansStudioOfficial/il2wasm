@@ -13,7 +13,17 @@ public static class Page
     [DllImport("page", EntryPoint = "fire"), WasmImportLinkage]
     public static extern void Fire(int id);
 
+    /// <summary>The host calls the export page_later(id) after ms milliseconds, from its own event loop (a page's setTimeout).</summary>
+    [DllImport("page", EntryPoint = "after"), WasmImportLinkage]
+    public static extern void After(int id, int ms);
+
     public static void SetTitle(string title) => SetTitleCore(title);
+
+    /// <summary>What page_later does with its id.</summary>
+    public static System.Action<int>? Later;
+
+    [UnmanagedCallersOnly(EntryPoint = "page_later")]
+    static void OnLater(int id) => Later?.Invoke(id);
 
     public static int Events;
 

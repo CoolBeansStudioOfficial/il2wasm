@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A Web API package as a WebIDL generator would write it (docs/WEB-BINDINGS.md; tools/web-bindings-check.mjs):
+       [WebMember] P/Invokes of every kind and marshalled type, wrapper classes that release their handles, and a
+       [JSBody] import. The "web" it binds is the fake object model of tests/Packages/WebBindingProbe/fake-web.mjs. -->
+  <ItemGroup>
+    <ProjectReference Include="../../../src/Il2Wasm.Interop/Il2Wasm.Interop.csproj" />
+  </ItemGroup>
+</Project>

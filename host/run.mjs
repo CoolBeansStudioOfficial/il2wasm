@@ -1,9 +1,17 @@
 // Minimal engine for tests: creates the shared memory, supplies il2wasm's engine imports, logs boundary calls.
-// usage: node host/run.mjs module.wasm [export=main] [--pages N] [--max-pages N] [-- program arguments...]
+// usage: node host/run.mjs module.wasm [export=main] [--pages N] [--max-pages N] [--no-block] [-- program arguments...]
 // (the program's command line is the module's file name, then the arguments after --)
-import { readFileSync, writeFileSync, writeSync } from 'node:fs';
+// --no-block: the host of a browser page's main thread, emulated (host/README.md, "A page's main thread"): the main thread
+// must not block (main_can_block 0), and a module with one thread (il2wasm --no-threads) is driven by this host's event loop:
+// Main returns and the program lives on; its timers are setTimeout, its pool's work a setTimeout 0 that calls il2wasm_work,
+// its host operations' completions calls of il2wasm_host_complete, and a package's JavaScript may call its exports at any
+// time. The program ends when nothing is left to run (no timer, no work, no host operation pending: Node's loop is empty; once an
+// async Main has ended, a timer or host operation still pending no longer counts, as in .NET),
+// or at an unhandled exception; the end-of-run reports (IL2WASM_PRINT_LIVE, the heap check) are made then.
+import { readFileSync, writeFileSync } from 'node:fs';
 import { il2wasmImports, threadImports, writeAll } from './engine.mjs';
-import { startIo } from './http.mjs';
+import { startIo, hostDrivenCompletions } from './http.mjs';
+import { inlineNet, usesNet } from './io-core.mjs';
 import { openSnapshot } from './snapshot.mjs';
 import { linkNatives, bindNatives, loadHostImports } from './natives.mjs';
 import { dirname, join } from 'node:path';
@@ -11,12 +19,13 @@ import { pathToFileURL } from 'node:url';
 
 const args = process.argv.slice(2);
 const file = args[0];
-let entry = 'main', pages = 256, maxPages = 16384, userMax = false;
+let entry = 'main', pages = 256, maxPages = 16384, userMax = false, noBlock = false, shared = true;
 globalThis.__il2wasmArgs = [file];
 for (let i = 1; i < args.length; i++) {
   if (args[i] === '--') { globalThis.__il2wasmArgs.push(...args.slice(i + 1)); break; }
   if (args[i] === '--pages') pages = +args[++i];
   else if (args[i] === '--max-pages') { maxPages = +args[++i]; userMax = true; }
+  else if (args[i] === '--no-block') noBlock = true;
   else entry = args[i];
 }
 
@@ -24,7 +33,7 @@ const bytes = readFileSync(file);
 const tRead = performance.now();
 const module = new WebAssembly.Module(bytes);
 const tModule = performance.now();
-// the memory the module asks for (its import of env.memory: at least, at most), unless the command line says more
+// the memory the module asks for (its import of env.memory: at least, at most, shared or not), unless the command line says more
 {
   const leb = (p) => { let r = 0, s = 0, x; do { x = bytes[p.i++]; r += (x & 0x7f) * 2 ** s; s += 7; } while (x & 0x80); return r; };
   const p = { i: 8 };
@@ -38,7 +47,7 @@ const tModule = performance.now();
         else if (kind === 1) { p.i++; const f = leb(p); leb(p); if (f & 1) leb(p); }
         else if (kind === 2) {
           const f = leb(p), min = leb(p), max = f & 1 ? leb(p) : 65536;
-          if (mod === 'env' && field === 'memory') { pages = Math.max(pages, min); maxPages = Math.min(Math.max(maxPages, pages), max); if (!userMax) maxPages = max; }
+          if (mod === 'env' && field === 'memory') { shared = (f & 2) !== 0; pages = Math.max(pages, min); maxPages = Math.min(Math.max(maxPages, pages), max); if (!userMax) maxPages = max; }
         }
         else if (kind === 3) p.i += 2;
         else if (kind === 4) { p.i++; leb(p); }
@@ -51,21 +60,35 @@ const tModule = performance.now();
 // IL2WASM_SNAPSHOT=<file>: the module's state kept from one process to the next (host/snapshot.mjs)
 const snapshot = process.env.IL2WASM_SNAPSHOT ? openSnapshot(process.env.IL2WASM_SNAPSHOT, bytes, globalThis.__il2wasmArgs.slice(1)) : null;
 let threadsStarted = false, httpUsed = false;
-const memory = new WebAssembly.Memory({ initial: pages, maximum: maxPages, shared: true });
+// (shared memory for a module with threads; a module that runs no thread may declare unshared memory, and gets it)
+const memory = new WebAssembly.Memory({ initial: pages, maximum: maxPages, shared });
 let buf = '';
 let reported = false; // (an exception was reported: a trap that follows is the instance ending itself, as FailFast and a finalizer's exception end it)
 const flush = () => { if (buf) { writeAll(1, buf); buf = ''; } };
 let threaded = process.env.IL2WASM_UNBUFFERED === "1"; // once a worker exists (or IL2WASM_UNBUFFERED=1), output is written through at once so it interleaves in order
+// (--no-block, set below: through at once too, as a package's JavaScript writes its own and calls the module from its own loop)
+// (the host's event loop, --no-block: the export calls it makes run one at a time from Node's loop, never inside a call into
+// the module; after an unhandled exception it makes none, as the process would have ended)
+let ended = false, mainPending = false, mainDone = false, hostTimer = null, instance = null;
+const callExport = (name, ...a) => { if (ended) return; try { instance.exports[name](...a); } finally { flush(); } };
 const out = {
-  mainCanBlock: true, // (a Node process: its main thread may wait)
+  mainCanBlock: !noBlock, // (a Node process: its main thread may wait; --no-block: a page's may not)
+  loop: noBlock ? {
+    scheduleTimer: (ms) => { if (hostTimer) clearTimeout(hostTimer); hostTimer = setTimeout(() => { hostTimer = null; callExport('il2wasm_timers'); }, ms); if (mainDone) hostTimer.unref(); },
+    scheduleWork: () => { setTimeout(() => callExport('il2wasm_work'), 0); },
+    mainAsync: () => { mainPending = true; },
+    mainFinished: (code) => { mainPending = false; mainDone = true; hostTimer?.unref(); /* (once the async Main has ended a timer does not keep the process alive, as in .NET: e.g. HttpClient's timeout, whose host timer stays set after its token source is disposed) */ if (code !== 0 && process.exitCode === undefined) process.exitCode = code; },
+  } : undefined,
   write: (s) => { if (threaded) { writeAll(1, s); return; } buf += s; if (buf.length > 65536) flush(); },
   error: (type, message, stack) => {
     flush();
     reported = true;
     process.stderr.write(`Unhandled exception. ${type}: ${message}${stack ? '\n' + stack : ''}\n`);
     process.exitCode = 3;
+    if (noBlock) { ended = true; if (hostTimer) clearTimeout(hostTimer); hostTimer = null; }
   },
 };
+if (noBlock) threaded = true;
 const spawned = () => { threadsStarted = true; if (!threaded) { flush(); threaded = true; } };
 const imports = { env: { memory }, il2wasm: { ...il2wasmImports(module, () => memory, out), ...threadImports(module, memory, out, spawned) } };
 // the native libraries the module links (host/natives.mjs), from the module's directory
@@ -81,11 +104,23 @@ for (const imp of WebAssembly.Module.imports(module)) {
 }
 // (a module with threads: a worker is made ready now, so its first thread starts at once)
 if (WebAssembly.Module.exports(module).some((x) => x.name === '__thread_entry')) imports.il2wasm.__prewarm();
-startIo(module, memory);
-if (snapshot) for (const k of Object.keys(imports.il2wasm)) if (k.startsWith('http_')) { const f = imports.il2wasm[k]; imports.il2wasm[k] = (...a) => { httpUsed = true; return f(...a); }; }
+// the network (host/io-core.mjs): on shared memory in the I/O worker, which reads and writes the module's memory itself (with
+// --no-block its completions come through the host's loop); a module on unshared memory runs the handlers on this thread,
+// as a page's main thread does (io-core.mjs's inlineNet; web/il2wasm-web.mjs's pageNet), which needs the host's loop
+// (--no-block): a module that blocks this thread could never see its fetch settle
+if (shared) {
+  startIo(module, memory);
+  if (noBlock) hostDrivenCompletions(imports.il2wasm, (op, result, length) => callExport('il2wasm_host_complete', op, result, length), () => ended, () => mainDone);
+} else if (usesNet(module)) {
+  if (noBlock) Object.assign(imports.il2wasm, inlineNet(() => memory, { deliver: (op, result, length) => callExport('il2wasm_host_complete', op, result, length), warn: (t) => process.stderr.write(t + '\n') }).imports);
+  else for (const k of Object.keys(imports.il2wasm)) if (k.startsWith('http_') || k.startsWith('ws_') || k.startsWith('host_completion')) imports.il2wasm[k] = () => { throw new Error('il2wasm host: the network of a module on unshared memory needs the host\'s event loop: run it with --no-block'); };
+}
+if (snapshot) for (const k of Object.keys(imports.il2wasm)) if (k.startsWith('http_') || k.startsWith('ws_')) { const f = imports.il2wasm[k]; imports.il2wasm[k] = (...a) => { httpUsed = true; return f(...a); }; }
 const t0 = performance.now();
-const instance = new WebAssembly.Instance(module, imports);
-bindNatives(instance.exports); // (the libraries' allocator is the module's: host/natives.mjs)
+instance = new WebAssembly.Instance(module, imports);
+// (the libraries' allocator is the module's, and a package's JavaScript calls the exports: host/natives.mjs; --no-block, once the
+// program has ended at an unhandled exception those calls do nothing, as the page's host would have ended the instance)
+bindNatives(noBlock ? Object.fromEntries(Object.entries(instance.exports).map(([k, v]) => [k, typeof v === 'function' ? (...a) => (ended ? undefined : v(...a)) : v])) : instance.exports);
 // (a module built by the IL front end with IL2WASM_COUNT_RC=1, Lower/RcStats.cs: its count sites' table written at
 // exit, however the program ends: to IL2WASM_RCSTATS_OUT as JSON for tools/il-rcstats.mjs; with IL2WASM_RCSTATS_PRINT=1
 // a summary on stderr; nothing otherwise, as the test harnesses read stderr)
@@ -130,12 +165,24 @@ for (let n = +(process.env.IL2WASM_REPEAT || 1), i = 1; i <= n; i++) {
   if (n > 1) process.stderr.write(`[host] call ${i} of ${entry}: ${(performance.now() - t).toFixed(0)} ms
 `);
 }
+// (output after the entry returned, from a callback of the host such as a settled promise of a Web API binding, is
+// written through: nothing flushes it later)
+threaded = true;
 // (an IL front-end main returns the exit code: an int Main's result or Environment.ExitCode, as .NET's process ends)
-if (entry === 'main' && !failed && typeof r === 'number' && r !== 0 && process.exitCode === undefined) process.exitCode = r;
+// (--no-block, an async Main: what main returned is no exit code, main_finished gives it)
+if (entry === 'main' && !failed && !mainPending && typeof r === 'number' && r !== 0 && process.exitCode === undefined) process.exitCode = r;
 const tReturned = performance.now();
-if (snapshot && entry === 'main') snapshot.save(instance, memory, { result: r, failed: failed || process.exitCode !== undefined, threads: threadsStarted, io: httpUsed });
+if (snapshot && entry === 'main' && !noBlock) snapshot.save(instance, memory, { result: r, failed: failed || process.exitCode !== undefined, threads: threadsStarted, io: httpUsed });
 // (the process lasts while a thread that is not a background one runs, as in .NET)
 imports.il2wasm.__mainReturned?.();
+// (--no-block: the program lives on until Node's loop is empty; the reports below are made then)
+if (noBlock) process.once('beforeExit', () => {
+  if (mainPending && !ended) process.stderr.write(`[host] the async Main's task had not ended when nothing was left to run\n`);
+  ended = true;
+  finish();
+});
+else await finish();
+async function finish() {
 if (process.env.IL2WASM_HOST_TIMES) { process.stderr.write(`[host] memory ${(memory.buffer.byteLength / 1048576).toFixed(0)} MB (its largest: a memory never shrinks)\n`); process.stderr.write(`[host] ${entry} returned at ${tReturned.toFixed(0)} ms${globalThis.__il2wasmStackStats ? `; ${globalThis.__il2wasmStackStats.calls} stacks asked for, ${globalThis.__il2wasmStackStats.ms.toFixed(0)} ms` : ''}
 `); process.on('exit', () => process.stderr.write(`[host] exit at ${performance.now().toFixed(0)} ms
 `)); }
@@ -173,3 +220,4 @@ if (process.env.IL2WASM_PRINT_LIVE_TYPES && instance.exports.il2wasm_live_types)
   console.error(`live-types: ${parts.join(',')}`);
 }
 if (process.env.IL2WASM_PRINT_LIVE && instance.exports.il2wasm_live) console.error(`live: ${instance.exports.il2wasm_live()}`);
+}

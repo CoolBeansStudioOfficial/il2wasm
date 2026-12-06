@@ -39,12 +39,14 @@ static class EndToEnd
     /// <summary>IL2WASM_IL_CHECKED=1: every program compiled as the checked build (Lower/Checks.cs), as framework mode does.</summary>
     internal static readonly bool s_checked = Environment.GetEnvironmentVariable("IL2WASM_IL_CHECKED") == "1";
 
-    public static string Run(byte[] wasm, string name, bool live = true)
+    /// <summary>noBlock: the host of a browser page's main thread (host/run.mjs --no-block: the host's event loop drives the
+    /// module, Boundary/EventLoop.cs).</summary>
+    public static string Run(byte[] wasm, string name, bool live = true, bool noBlock = false)
     {
         var file = Path.Combine(Build.Dir, name + ".wasm");
         File.WriteAllBytes(file, wasm);
         // (UTF-8 both ways: the host writes UTF-8, and a program's text beyond ASCII is compared as the oracle has it)
-        var psi = new ProcessStartInfo("node", [Path.Combine(RepoRoot, "host", "run.mjs"), file]) { RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 };
+        var psi = new ProcessStartInfo("node", noBlock ? [Path.Combine(RepoRoot, "host", "run.mjs"), file, "--no-block"] : [Path.Combine(RepoRoot, "host", "run.mjs"), file]) { RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 };
         if (live) { psi.Environment["IL2WASM_PRINT_LIVE"] = "1"; psi.Environment["IL2WASM_PRINT_LIVE_TYPES"] = "1"; }
         using var p = Process.Start(psi)!;
         var stdout = p.StandardOutput.ReadToEndAsync();
@@ -173,7 +175,8 @@ static class EndToEnd
         if (stress) Environment.SetEnvironmentVariable("IL2WASM_GC_STRESS", "1");
         byte[] bytes;
         // ("// no-threads": the build has one thread, as IL2WASM_NO_THREADS=1: timers and the pool's work run when it waits)
-        bool noThreads = source.Contains("// no-threads", StringComparison.Ordinal);
+        // ("// no-block": the same build, run on the host of a page's main thread, whose event loop drives it: RunPrograms)
+        bool noThreads = source.Contains("// no-threads", StringComparison.Ordinal) || source.Contains("// no-block", StringComparison.Ordinal);
         bool oldNoThreads = IlCompiler.NoThreads;
         if (noThreads) IlCompiler.NoThreads = true;
         // (the leak check: the module prints the heap report at exit, whose mark pass says which live objects the statics reach)
@@ -226,6 +229,8 @@ static class EndToEnd
             if (all && !Checks.InShard(name)) continue;
             if (all && Environment.GetEnvironmentVariable("IL2WASM_ONLY") is { Length: > 0 } onlyEnv && !onlyEnv.Split(',').Any(o => name.StartsWith(o))) continue;
             var src = File.ReadAllText(file);
+            // (a program that reads IL2WASM_TEST_SERVER talks to tools/net-test-server.mjs: started for it, once)
+            if (src.Contains("IL2WASM_TEST_SERVER", StringComparison.Ordinal)) NetTestServer.Ensure();
             // ("// plan: only": a program whose output depends on the memory model's plan; the naive plan
             // (IL2WASM_MEM_NAIVE=1) is the baseline that leaks there. "// live: n": with the plan, the objects live at exit, counted)
             var lines = src.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
@@ -244,7 +249,7 @@ static class EndToEnd
                 // ("// idiom: on|off": the console idiom (Lower/ConsoleIdiom.cs) is applied, or not, to this program)
                 if (!Il2Wasm.IL.Lower.ConsoleIdiom.Off && lines.FirstOrDefault(l => l.StartsWith("// idiom: ")) is { } il && il[10..].Trim().Split(' ')[0] is var want and ("on" or "off"))
                     c.Eq($"{name}: the console idiom is {want}", Il2Wasm.IL.Lower.ConsoleIdiom.Applied ? "on" : "off", want);
-                actual = Run(wasm, name);
+                actual = Run(wasm, name, noBlock: lines.Contains("// no-block"));
                 LeakCheck(c, name);
                 // ("// escape: shared A, B" and "// escape: local C, D": the thread escape analysis's answer for the program's own
                 // classes, by name: shared types may be reached by two threads, local ones by no more than one)
@@ -312,4 +317,22 @@ static class EndToEnd
     }
 
     internal static string Indent(string s) => string.Join("", s.Split('\n').Take(int.TryParse(Environment.GetEnvironmentVariable("IL2WASM_TEST_LINES"), out int tl) ? tl : 40).Select(l => "       | " + l + "\n"));
+}
+
+/// <summary>tools/net-test-server.mjs, the local HTTP and WebSocket server of the network programs (f240...): started once, on the
+/// first program that names IL2WASM_TEST_SERVER, its address put in this process's environment (the oracle runs here, and the
+/// module's host inherits it); it ends with this process (its stdin closes).</summary>
+static class NetTestServer
+{
+    static Process? s_server;
+
+    public static void Ensure()
+    {
+        if (s_server != null) return;
+        var psi = new ProcessStartInfo("node", [Path.Combine(EndToEnd.RepoRoot, "tools", "net-test-server.mjs")]) { RedirectStandardOutput = true, RedirectStandardInput = true };
+        s_server = Process.Start(psi)!;
+        var line = s_server.StandardOutput.ReadLine() ?? throw new Exception("tools/net-test-server.mjs did not start");
+        Environment.SetEnvironmentVariable("IL2WASM_TEST_SERVER", "http://127.0.0.1:" + line["listening ".Length..].Trim());
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { s_server.Kill(); } catch { } };
+    }
 }

@@ -425,7 +425,7 @@ public sealed partial class IlCompiler
         _entryMethod = entry;
         _solver = new Il2Wasm.IL.Memory.Solver(this) { Entry = entry };
         if (entry != null) _solver.Root(entry);
-        foreach (var em in ExportModulesOf(entry)) foreach (var (_, m) in ExportMethods(em)) _solver.Root(m);
+        foreach (var (_, m) in AllExports(entry)) _solver.Root(m);
         // (what the round before's generated code reached and constructed: the parts lowering makes, which the IR
         // does not show; each round reaches a subset of the round before's program, so these are a sound start)
         if (_seedMethods != null) foreach (var m in _seedMethods) _solver.Root(m);
@@ -497,7 +497,7 @@ public sealed partial class IlCompiler
         _lateClosed = false;
         var main = entry != null ? FunctionFor(entry) : null;
         // il-runtime: [UnmanagedCallersOnly(EntryPoint)] exports, wrapped (Exports.cs)
-        foreach (var em in ExportModulesOf(entry)) RootExports(em);
+        foreach (var (name, m) in AllExports(entry)) Export(name, m);
         ExportPluginParts();
         ExportStateParts();
         for (; ; )

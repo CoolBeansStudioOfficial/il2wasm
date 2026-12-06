@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The attributes and types of il2wasm's Web API bindings (docs/WEB-BINDINGS.md), for a package that would rather
+       not define them itself: the compiler recognizes them by full name, wherever they are defined. No dependency of
+       its own; Interop.cs may also be included as a source file. -->
+  <PropertyGroup>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+</Project>

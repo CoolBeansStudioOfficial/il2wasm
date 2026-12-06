@@ -104,3 +104,17 @@ the program uses next to the module and lists them in the `il2wasm.hostimports` 
 which are roots. Nothing about it is special to one package: a web framework, an engine package and a test use the
 same path, and a host that wants a module to have less supplies other functions. Check: `node tools/host-imports-check.mjs`
 (tests/Packages/HostImportProbe, shipped and checked).
+
+On a browser page's main thread (a module built with `--no-threads`, whose host's `main_can_block` answers 0) the page's
+event loop drives the program, as .NET's single-threaded browser build (host/README.md, "A page's main thread"): `Main`
+returns to the page and the program lives on, its timers and its thread pool's work run from the page's callbacks, and a
+package's JavaScript may call the exports whenever its events happen (`exports().page_later(id)` from a `setTimeout`, a DOM
+listener, a promise's settling). Such an event runs with the whole runtime: it may complete a `TaskCompletionSource` that
+an async method awaits (the awaiting code goes on from the page's next work callback, not inside the event), allocate,
+write to the console; an exception that escapes it is reported through `report_exception` and ends the program. A
+blocking wait inside it throws `PlatformNotSupportedException` as on .NET's browser build, so an event handler that needs
+to wait awaits. Check: the page variant of `tools/host-imports-check.mjs` (`host/run.mjs --no-block`), and
+`tools/page-check.mjs` in Chromium (`host/web/run-page.mjs`).
+
+A Web API package (generated from WebIDL) marks its P/Invokes `[WebMember]` instead and carries no JavaScript: the
+compiler's binding backend writes the glue for the members the program reaches (docs/WEB-BINDINGS.md).

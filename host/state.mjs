@@ -17,9 +17,9 @@ const PAGE = 65536;
 const here = dirname(fileURLToPath(import.meta.url));
 let engine = null;
 
-/** The memory a module asks for (its import of env.memory): [initial pages, maximum pages]. */
+/** The memory a module asks for (its import of env.memory): [initial pages, maximum pages, shared]. */
 function memoryLimits(bytes) {
-  let pages = 256, maxPages = 65536;
+  let pages = 256, maxPages = 65536, shared = true;
   const leb = (p) => { let r = 0, s = 0, b; do { b = bytes[p.i++]; r += (b & 0x7f) * 2 ** s; s += 7; } while (b & 0x80); return r; };
   const p = { i: 8 };
   while (p.i < bytes.length) {
@@ -30,7 +30,7 @@ function memoryLimits(bytes) {
         const mod = name(), field = name(), kind = bytes[p.i++];
         if (kind === 0) leb(p);
         else if (kind === 1) { p.i++; const f = leb(p); leb(p); if (f & 1) leb(p); }
-        else if (kind === 2) { const f = leb(p), min = leb(p), max = f & 1 ? leb(p) : 65536; if (mod === 'env' && field === 'memory') { pages = Math.max(pages, min); maxPages = max; } }
+        else if (kind === 2) { const f = leb(p), min = leb(p), max = f & 1 ? leb(p) : 65536; if (mod === 'env' && field === 'memory') { pages = Math.max(pages, min); maxPages = max; shared = (f & 2) !== 0; } }
         else if (kind === 3) p.i += 2;
         else if (kind === 4) { p.i++; leb(p); }
       }
@@ -38,7 +38,7 @@ function memoryLimits(bytes) {
     }
     p.i = end;
   }
-  return [pages, maxPages];
+  return [pages, maxPages, shared];
 }
 
 /** A module instantiated against a memory of its own and the engine's imports, not initialized.
@@ -46,8 +46,8 @@ function memoryLimits(bytes) {
 export async function makeInstance(bytes, out) {
   engine ??= await import('file://' + join(here, 'engine.mjs').replace(/\\/g, '/'));
   const module = new WebAssembly.Module(bytes);
-  const [pages, maxPages] = memoryLimits(bytes);
-  const memory = new WebAssembly.Memory({ initial: pages, maximum: maxPages, shared: true });
+  const [pages, maxPages, shared] = memoryLimits(bytes);
+  const memory = new WebAssembly.Memory({ initial: pages, maximum: maxPages, shared });
   const host = { mainCanBlock: true, ...out };
   const imports = { env: { memory }, il2wasm: { ...engine.il2wasmImports(module, () => memory, host), ...engine.threadImports(module, memory, host, () => {}) } };
   for (const imp of WebAssembly.Module.imports(module)) {

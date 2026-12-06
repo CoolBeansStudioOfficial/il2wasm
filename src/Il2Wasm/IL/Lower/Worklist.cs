@@ -384,7 +384,7 @@ public sealed partial class IlCompiler
     static void RootInitial(IlCompiler host, Worklist wl, MethodDesc? entry)
     {
         if (entry != null) wl.Sv.Root(entry);
-        foreach (var em in host.ExportModulesOf(entry)) foreach (var (_, m) in ExportMethods(em)) wl.Sv.Root(m);
+        foreach (var (_, m) in host.AllExports(entry)) wl.Sv.Root(m);
         host.RootPluginExports();
         host.RootStateExports();
     }

@@ -40,7 +40,7 @@ static class Libraries
         "System.Diagnostics.DiagnosticSource", "System.Formats.Asn1", "System.Security.Claims",
         "System.Diagnostics.StackTrace", "System.Threading.Channels", "System.Diagnostics.FileVersionInfo", "System.Diagnostics.Process", "System.IO.FileSystem.Watcher", "System.Net.Primitives",
         "System.Security.Cryptography", "System.Text.Encodings.Web", "System.IO.Pipelines", "System.Text.Json", "System.Net.NameResolution", "System.Net.Sockets", "System.Net.Security",
-        "System.Net.Quic", "System.Net.NetworkInformation", "System.Net.Http", "System.IO.IsolatedStorage", "System.Net.Requests", "System.Net.WebClient", "System.Net.Mail",
+        "System.Net.Quic", "System.Net.NetworkInformation", "System.Net.Http", "System.Net.WebSockets.Client", "System.IO.IsolatedStorage", "System.Net.Requests", "System.Net.WebClient", "System.Net.Mail",
         "System.Runtime.Serialization.Primitives", "System.Private.Xml", "System.Xml.XPath",
         "System.Private.Xml.Linq", "System.Xml.XPath.XDocument", "System.Text.Encoding.CodePages",
         "Microsoft.CodeAnalysis", "Microsoft.CodeAnalysis.CSharp",
@@ -132,6 +132,7 @@ sealed class Manifest
         ("src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.Threads.cs", "il2wasm's workers have no JS event loop to yield to"),
         ("src/libraries/System.Private.CoreLib/src/System/TimeZoneInfo.Unix.NonAndroid.cs", "no time zone database: the local zone has the engine clock's offset (Boundary/TimeZoneInfo.Il2Wasm.cs)"),
         ("src/libraries/System.Net.Http/src/System/Net/Http/BrowserHttpHandler/BrowserHttpInterop.cs", "the browser runtime's JavaScript interop: the host's fetch, through imports (Boundary/BrowserHttpInterop.cs)"),
+        ("src/libraries/System.Net.WebSockets.Client/src/System/Net/WebSockets/BrowserWebSockets/BrowserInterop.cs", "the browser runtime's JavaScript interop: the host's WebSocket, through imports (Boundary/BrowserWebSocketInterop.cs)"),
     ];
     readonly SortedSet<string> unknown = [];
     // il2wasm's choices: the projects may not override them

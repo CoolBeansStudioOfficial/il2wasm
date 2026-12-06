@@ -20,9 +20,11 @@ public sealed partial class IlCompiler
         foreach (var (name, m) in ExportMethods(module)) Export(name, m);
     }
 
-    void Export(string name, MethodDesc m)
+    void Export(string name, MethodDesc m) => ExportWrapped(name, FunctionFor(m));
+
+    /// <summary>The function exported as name, wrapped: an exception that escapes it is reported, the result is 0.</summary>
+    void ExportWrapped(string name, WasmFunction inner)
     {
-        var inner = FunctionFor(m);
         var t = inner.Type;
         var f = Module.AddFunction("export " + name, t);
         f.Exports.Add(name);

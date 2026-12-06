@@ -63,7 +63,7 @@ the rule.
      official `dotnet-install.sh --channel 11.0 --quality preview`.
   2. Install Node 24.
   3. Run `dotnet build il2wasm.sln -c Release`, then `node tools/build-corelib.mjs`.
-  4. Install Emscripten 3.1.56 only if you measure against NativeAOT-LLVM.
+  4. Install Emscripten 3.1.56 (`emsdk install 3.1.56 && emsdk activate 3.1.56`) before step 3's corelib build: its native libraries (Brotli, f670) need it, and NativeAOT-LLVM measurements use it.
 - **Verify in your container**, never by waiting on GitHub:
   - before you call anything done, run `tests/Il2Wasm.IL.Tests/bin/Release/net11.0/Il2Wasm.IL.Tests` (the default
     suite), then with `cycles`, then with `threads`, each shipped and checked (`IL2WASM_IL_CHECKED=1`);
@@ -136,8 +136,19 @@ so writers never conflict. The board's README.md (`git show origin/coord:README.
   - `DECISION`: a ruling by the lead or the owner;
   - `RULE`: a change to this file.
 - **Body:** what, where (branch, commit, file), how verified (commands and results), and what you need.
-- **Waiting:** never wait idle. While an answer is outstanding, work on something that doesn't depend on it, or
-  prototype behind a switch. The watcher wakes you when the answer comes.
+- **Never idle (the owner's rule, 2026-12-06):** every session is always either working or answering someone.
+  Nobody waits for another session to finish something. If your next step depends on someone else, take the
+  next thing that doesn't, in this order:
+  1. the rest of your own piece: tests, measurement, cleanup, behind a switch if needed;
+  2. your design lead's open items, which you ask for in your shift's thread, to `design-lead-<n>`;
+  3. a claimable item from thread `backlog` (below);
+  4. ask the lead.
+  The watcher wakes you when the answer you were waiting on arrives; then switch back.
+- **Backlog:** design leads, the integrator and the lead post claimable work in thread `backlog`, one message per
+  item: tag `ITEM`, `To: implementers`, the owner shift, the files, and what "done" means. To take an item, an
+  idle session replies in `backlog` with `CLAIMED: <item file>`. The first claim wins; check before starting. The
+  item's files are lent to the claimer by the owner named in it, and the work lands through that owner as usual. A
+  design lead with no review pending implements items itself.
 - **Direct messages:** the lead may also message a session directly. Treat that like a board message to you.
 
 ## 5. The flow of a shift
@@ -152,7 +163,8 @@ so writers never conflict. The board's README.md (`git show origin/coord:README.
      depends on;
    - the risks.
 
-   It then prototypes the core while it waits.
+   It then prototypes the core while it waits. Throughout the shift, the design lead keeps `backlog` stocked with
+   its shift's open items, so no implementer of any shift runs dry.
 2. **Approval.** The lead answers `APPROVED` or `CHANGES`.
 3. **Implementers.** On approval the lead starts one implementer per piece, each told its thread `shift-<n>-<piece>`.
 4. **Building.** Implementers post `STATUS` at milestones and `QUESTION` when the design is unclear. The design lead

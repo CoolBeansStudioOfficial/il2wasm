@@ -57,8 +57,12 @@ static class Program
         Try("callback outside a region", () => GC.RegisterNoGCRegionCallback(1000, () => { }));
         GC.TryStartNoGCRegion(1024 * 1024);
         Try("callback of size 0", () => GC.RegisterNoGCRegionCallback(0, () => { }));
-        Try("callback", () => GC.RegisterNoGCRegionCallback(1000, () => { }));
-        Try("callback again", () => GC.RegisterNoGCRegionCallback(1000, () => { }));
+        // (256 KB, not 1000 bytes: .NET refuses a callback whose size the region has already allocated, and the oracle is
+        // .NET in a loaded test process, whose own allocations since the region started (the size-0 call's exception, the
+        // runtime's) passed 1000 bytes there: "Allocated memory exceeds specified memory"; il2wasm allocates nothing behind
+        // the program's back)
+        Try("callback", () => GC.RegisterNoGCRegionCallback(256 * 1024, () => { }));
+        Try("callback again", () => GC.RegisterNoGCRegionCallback(256 * 1024, () => { }));
         Try("set the latency mode in a region", () => GCSettings.LatencyMode = GCLatencyMode.Batch);
         Try("end", () => GC.EndNoGCRegion());
 

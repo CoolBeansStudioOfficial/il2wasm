@@ -557,6 +557,7 @@ internal sealed class WasmModule
         var exports = new List<(string name, byte kind, int idx)>();
         foreach (var f in defined.Concat(imports)) foreach (var e in f.Exports) exports.Add((e, 0, f.Index));
         foreach (var g in globals) if (g.Export != null) exports.Add((g.Export, 3, g.Index));
+        foreach (var t in Tags) if (t.Export != null) exports.Add((t.Export, 4, t.Index));
         exports.Sort((a, b) => string.CompareOrdinal(a.name, b.name));
         Section(w, 7, s => { s.U32(exports.Count); foreach (var e in exports) { s.Name(e.name); s.Byte(e.kind); s.U32(e.idx); } });
         if (Table.Count > 0)

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Web API bindings against a real browser's DOM (docs/WEB-BINDINGS.md; tools/web-bindings-page-check.mjs runs it in
+       Chromium on a page's main thread): the declarations name real Web API members, the JavaScript binding backend's
+       web.glue.mjs connects them. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/Il2Wasm.Interop/Il2Wasm.Interop.csproj" />
+  </ItemGroup>
+</Project>

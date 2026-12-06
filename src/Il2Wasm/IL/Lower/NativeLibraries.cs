@@ -92,7 +92,7 @@ public sealed partial class IlCompiler
     /// <summary>The host-import modules any round imported (shared by the rounds, as the linked libraries are).</summary>
     SortedSet<string> _hostModules = new(StringComparer.Ordinal);
 
-    void CarryOverLibraries(IlCompiler next) { next._linkedLibraries = _linkedLibraries; next._hostModules = _hostModules; next.FindNativeLibraries(_libraryDirs); }
+    void CarryOverLibraries(IlCompiler next) { next._linkedLibraries = _linkedLibraries; next._hostModules = _hostModules; next._webOutput = _webOutput; next.WebBackend = WebBackend; next.FindNativeLibraries(_libraryDirs); }
 
     /// <summary>Copies the WASM builds of the libraries the module links next to it, where the host looks.</summary>
     /// <summary>The files a host needs beside the module: the native libraries' WASM builds any round linked and the
@@ -130,6 +130,7 @@ public sealed partial class IlCompiler
     /// marshals back; or what .NET throws when the library cannot be loaded or has no such entry point.</summary>
     WasmFunction? LinkedNativeFunction(MethodDesc m, EcmaMethod em, PInvokeMetadata md, string entry)
     {
+        if (IsWebBinding(em)) return WebBindingFunction(m, em, md, entry); // (a Web API binding: WebBindings.cs)
         if (em.HasCustomAttribute("System.Runtime.InteropServices", "WasmImportLinkageAttribute")) return HostImportFunction(m, em, md, entry);
         var lib = LinkedLibrary(md.Module);
         if (lib == null) return null;
@@ -193,10 +194,13 @@ public sealed partial class IlCompiler
     /// <summary>The il2wasm.natives section (after layout: the libraries' addresses are known).</summary>
     void AddNativeLibrarySection()
     {
-        if (!_nativeSection) return;
+        if (!_nativeSection && _webBindings.Count == 0) return;
         var glue = new StringBuilder();
         foreach (var mod in _hostModules)
             if (_hostGlue.TryGetValue(mod, out var file)) glue.Append(mod).Append('\t').Append(System.IO.Path.GetFileName(file)).Append('\n');
+        // (the binding backend's generated host code: WebBindings.cs)
+        AddWebBindingFiles();
+        foreach (var (mod, file) in _webOutput.Modules) glue.Append(mod).Append('\t').Append(file).Append('\n');
         if (glue.Length > 0) Module.CustomSections.Add(new CustomSection("il2wasm.hostimports", Encoding.UTF8.GetBytes(glue.ToString())));
         if (!_wasmLibraries.Values.Any(l => l.Used)) return;
         var sb = new StringBuilder();
