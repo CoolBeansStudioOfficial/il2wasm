@@ -1311,9 +1311,17 @@ sealed partial class FunctionLowering
     /// then Rt.ArenaUnlink(old, container, slot), slot 0 for an array's element), or through an address that can land
     /// in one (LinkAt: "arena.link at"/"arena.unlink at"). The value is counted first (or moved in), as a plain store's;
     /// every link is followed by its unlink, with the old value (0 for an initializing store, whose old value is null).</summary>
+    /// <summary>A store through an address (StoreKind.LinkAt) whose address is directly a field or element address of
+    /// an object in hand: that object, and whether the slot is an array's element (shift 2 piece 4b, the body in
+    /// Lower/RootLinks.cs). Left null: the store finds its slot's object at run time (Rt.SlotOwner).</summary>
+    partial void RootLink(Node site, ref Node? root, ref bool element);
+
     void StoreLinked(int addr, int offset, Node v, bool moved, Node site, StoreKind gk)
     {
         bool element = site.Op == Opc.StElem;
+        // (piece 4b: a LinkAt into a known object links on that object, as a store through it: no Rt.SlotOwner)
+        Node? root = null;
+        if (gk == StoreKind.LinkAt) { RootLink(site, ref root, ref element); if (root == null) element = false; }
         if (Il2Wasm.IL.Ir.Constants.MemStats)
         {
             // (the diagnosis of the arena merges: which store made each)
@@ -1322,7 +1330,7 @@ sealed partial class FunctionLowering
         }
         int val = E.AddLocal(ValType.I32), old = E.AddLocal(ValType.I32);
         void Slot() { E.Get(addr); if (offset != 0) { E.I32(offset); E.Op(WOp.I32Add); } }
-        void Container() => Get(site.A[0]);
+        void Container() => Get(root ?? site.A[0]);
         Get(v); if (!moved) { Rc(site, RcCategory.StoreRetain); E.Call(StoreRetainFn(v)); } E.Set(val);
         bool oldGoes = OldReleased(site);
         // The store's own first question, without a call (IL2WASM_NO_INLINE_LINKS=1: always the call):
@@ -1356,7 +1364,7 @@ sealed partial class FunctionLowering
         // (threads: the link, the exchange and the unlink one step, the store's region: FunctionLowering.Threads.cs)
         int took = StoreRegionEnter(addr, offset, site, gk);
         E.Get(val);
-        if (gk is StoreKind.Link or StoreKind.Fresh) { Container(); if (element) E.I32(0); else Slot(); E.Call(gk == StoreKind.Fresh ? C.ArenaLinkFreshFn : C.ArenaLinkFn); }
+        if (gk is StoreKind.Link or StoreKind.Fresh || root != null) { Container(); if (element) E.I32(0); else Slot(); E.Call(gk == StoreKind.Fresh ? C.ArenaLinkFreshFn : C.ArenaLinkFn); }
         else { Slot(); E.Call(C.LinkAtFn); }
         E.Set(val);
         if (oldGoes && IlCompiler.ThreadBuild) { StoreRegionExchange(addr, offset, val, took); E.Set(old); }
@@ -1368,7 +1376,7 @@ sealed partial class FunctionLowering
         }
         if (oldGoes) Rc(site, RcCategory.StoreOld);
         E.Get(old);
-        if (gk is StoreKind.Link or StoreKind.Fresh) { Container(); if (element) E.I32(0); else Slot(); E.Call(gk == StoreKind.Fresh ? C.ArenaUnlinkFreshFn : C.ArenaUnlinkFn); }
+        if (gk is StoreKind.Link or StoreKind.Fresh || root != null) { Container(); if (element) E.I32(0); else Slot(); E.Call(gk == StoreKind.Fresh ? C.ArenaUnlinkFreshFn : C.ArenaUnlinkFn); }
         else { Slot(); E.Call(C.UnlinkAtFn); }
         StoreRegionExit(took);
     }
