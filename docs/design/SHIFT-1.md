@@ -406,7 +406,7 @@ What lowering reads (C/C*), and how each read becomes a recorded read:
 | `Solution` (plan, released, signatures) | shift 2's surface | answers through shift 2's frozen solution interface (depends on it) |
 | `Groups`, `LinksLeaves`, `Parts`, `PinsStatic*` | lazy memos over the solution | a recorded read per question asked (the memo stays and only the answer is recorded) |
 | `SharesSlot`, `SharesType` (ThreadEscape) | memos; **HoldsSet grows TypeSets' ids** | shift 5's TypeSets freeze before lowering (agreed); then a pure recorded read |
-| `CoreMethod` | **`Facts.MarkIndirect` writes ProgramFacts** | becomes a `Note` (a side effect the hit replays), or shift 6 makes it pure after the fixed point; asked in shift-6 |
+| `CoreMethod` | **`Facts.MarkIndirect` writes ProgramFacts** | shift 6 settles the mark in the fixed point, so on the engine path CoreMethod is a pure lookup; IL2WASM_DATAFLOW_CHECK fails an unset mark (design-lead-6, shift-1-parallel 20261206-024633) |
 | `Facts.Substitutions` | lazy XML load | thread-safe load (shift 6 ask 6); the answer is recorded |
 | `CanonActive` / Known | computed once | frozen before lowering (3.4) and part of the configuration answer |
 | `CheckLiveOn`, `Context`, `ExceptionTag`, `Rt`, `StackPointer`, `TokenAddress` | fixed per compile | covered by the configuration key, or the same for every method |
