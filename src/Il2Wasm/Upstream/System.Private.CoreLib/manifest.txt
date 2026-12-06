@@ -50,6 +50,7 @@ substitute	method	System.Gen2GcCallback	System.Void Register(System.Func`1)
 edit	src/libraries/System.Private.CoreLib/src/System/Buffers/SharedArrayPool.cs	_allTlsBuckets.Add(tlsBuckets, null);	
 edit	src/libraries/System.Private.CoreLib/src/System/Buffers/SharedArrayPool.cs	Gen2GcCallback.Register(s => ((SharedArrayPool<T>)s).Trim(), this);	
 edit	src/libraries/System.Private.CoreLib/src/System/Buffers/SharedArrayPool.cs	_allTlsBuckets = new ConditionalWeakTable<SharedArrayPoolThreadLocalArray[], object?>();	_allTlsBuckets = null!;
+edit	src/libraries/System.Private.CoreLib/src/System/Threading/Lock.cs	AutoResetEvent waitEvent = WaitEvent ?? CreateWaitEvent(areContentionEventsEnabled);	if (timeoutMs < 0) Il2Wasm.Runtime.FinalizerThread.CheckBlock(_owningThreadId); AutoResetEvent waitEvent = WaitEvent ?? CreateWaitEvent(areContentionEventsEnabled);
 edit	src/libraries/System.Private.CoreLib/src/System/Threading/SpinWait.cs	Thread.Sleep(1);	Il2Wasm.Runtime.Threads.SpinPause(1);
 edit	src/libraries/System.Private.CoreLib/src/System/Threading/SpinWait.cs	Thread.Sleep(0);	Il2Wasm.Runtime.Threads.SpinPause(0);
 edit	src/libraries/System.Private.CoreLib/src/System/Threading/SpinWait.cs	Thread.Yield();	Il2Wasm.Runtime.Threads.SpinPause(0);

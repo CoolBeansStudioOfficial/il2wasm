@@ -65,6 +65,10 @@ public sealed partial class IlCompiler
         d.GGet(_destroyDepth); d.I32(1); d.Op(WOp.I32Sub); d.GSet(_destroyDepth);
         d.GGet(_destroyDepth); d.Op(WOp.I32Eqz);
         d.If();
+        // (the depth is 1 while the list is emptied: a destruction taken from it ends at depth 1, so its own
+        // rt.destroy_done does not empty the list again from inside this loop, which nested one more loop per
+        // MaxDestroyNesting objects of a long chain and ran out of stack itself; test f607's chain of objects whose link is of type object)
+        d.I32(1); d.GSet(_destroyDepth);
         var exit = d.Block(); var top = d.Loop();
         d.GGet(_destroyPending); d.Tee(q); d.Op(WOp.I32Eqz); d.BrIf(exit);
         d.Get(q); d.Load(WOp.I32Load); d.GSet(_destroyPending);
@@ -72,6 +76,7 @@ public sealed partial class IlCompiler
         d.Get(q); d.Call(Rt.Destroy);
         d.Br(top);
         d.End(); d.End();
+        d.I32(0); d.GSet(_destroyDepth);
         d.End();
     }
 

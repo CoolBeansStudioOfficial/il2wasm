@@ -14,11 +14,15 @@ using Microsoft.CodeAnalysis.Text;
 static class ExtraLibs
 {
     /// <summary>Libraries built from source. Each needs Upstream/&lt;Library&gt;/manifest.txt (CoreLibManifest lists them in Libraries.All).</summary>
-    public static readonly string[] Libraries = ["System.IO.IsolatedStorage", "System.Net.Requests", "System.Net.WebClient", "System.Net.NetworkInformation", "System.Net.Mail"];
+    public static readonly string[] Libraries = ["System.IO.IsolatedStorage", "System.Net.Requests", "System.Net.WebClient", "System.Net.NetworkInformation", "System.Net.Mail", "System.IO.Compression.Brotli"];
 
-    public static void Run(string outDir)
+    /// <summary>Builds every library but those in <paramref name="skip"/>, which keep the pack's own assembly (Layout copied it) and lose a pdb an
+    /// earlier build left.</summary>
+    public static void Run(string outDir, string[] skip)
     {
-        foreach (var lib in Libraries) Build1(outDir, lib);
+        foreach (var lib in Libraries)
+            if (skip.Contains(lib)) File.Delete(Path.Combine(outDir, lib + ".pdb"));
+            else Build1(outDir, lib);
     }
 
     /// <summary>The library's upstream files, read in one pass after they are fetched into the cache. The cache is shared with other builds, which change its sparse

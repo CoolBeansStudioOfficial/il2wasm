@@ -184,8 +184,8 @@ heap) are unacceptable for games and interactive pages on throttled devices.
 - **Finalizers run** when an object's last owner releases it (or with its group), exactly once. Any timing the CLR
   allows is fine; a finalizer that never runs is a leak.
 - **Finalizers run inline (owner)**, at the store or release that frees their object, never on a separate thread or
-  later. Inside a finalizer, `Thread.CurrentThread` reports a finalizer thread (`ManagedThreadId` 2, `Name` null,
-  `IsBackground` true, its own `[ThreadStatic]` and `AsyncLocal` state), and locks the interrupted code holds are not
+  later. Inside a finalizer, `Thread.CurrentThread` reports a finalizer thread (`ManagedThreadId` 1 and the main
+  thread 2, as under .NET 11; `Name` null, `IsBackground` true, its own `[ThreadStatic]` and `AsyncLocal` state), and locks the interrupted code holds are not
   the finalizer's own. A finalizer that would block on such a lock (it would wait under CoreCLR) is reported to the
   host and ends the instance, as an exception that escapes a finalizer does (it ends the process under .NET). In a
   group, the order is: clear the group's short weak references, run all its

@@ -566,6 +566,22 @@ frozen values).
   no arena_is_slot); (2) the remaining LinkAt's is_slot from an inline per-type slot bitmap; (3) arena_visit's callers
   on the self-compile profiled, the slot-bits path where a visit only collects linked slots. Each on a switch,
   measured on frames, bench and the self-compile profile (SHIFT-5.md 1.2a: arena_is_slot 15.5%, arena_visit 15.6%).
+  (4) (lead DECISION 00:30, amended 00:34 per design-lead-3) the arena's group, stripe and region locks (about 7% of
+  proof 3): compile time only. A cycle group whose member allocation tokens are all Local (shift 3's
+  IThreadFacts.OfToken / TokensOf, Memory/Threads.cs) lowers its LockGroupOf, StripeLock and Region* calls to the plain
+  arena paths; a group with any Sendable or Shared member keeps every lock. No run-time processor or thread-started
+  check. The runtime side is shift 2's; the lowering hook in FunctionLowering.Threads.cs goes through design-lead-3.
+  Implementer: impl-2-arena (thread shift-2-arena).
+- **merged into work/shift-2 (00:37):** acyclic 2c23e691 (9c384854), moves 20d8d35 (7632f09f, with a6bb436, the
+  FunctionLowering.cs hook that shift 1's own replaces when it lands).
+- **__Canon cone (lead DECISION 00:20, scope 00:22), b316e01e, to main on its own:** Solver.ConeOf gives every
+  canonical form (__Canon, __UniversalCanon, any instantiation holding one) the full cone, as object. On main the
+  modules for frames, bench and single-threaded shared-code programs are byte-identical; t649's module changes by 22
+  bytes and its flakiness is unchanged (the shift-3 handoff race). The fix is for the type and token solves' sets
+  (shift 3's token solve, shift 5's TypeSets.Filter).
+- **queued Groups.cs follow-ups (design-lead-5, 00:37; tests c720, c725 on work/shift-5):** (1) site hubs per holder:
+  at a store site read HoldsIds(HolderKey(f, h)) for each h in the receiver's set instead of FieldHubs(f, static type);
+  (2) AddDependentPairs per holder key instead of creation sites, so canonical code no longer gives up.
 
 ## 6. Risks
 

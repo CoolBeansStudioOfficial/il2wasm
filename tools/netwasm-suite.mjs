@@ -377,6 +377,9 @@ async function oracle(cases) {
 
 async function runIl2wasm(cases) {
   if (!compileCmd) { console.log('run: no compiler given (--compile or IL2WASM_COMPILE); skipped'); return; }
+  // (a command without {stress} builds the collects-at-every-allocation cases without --gc-stress, and every one of them
+  // then fails its GC.CollectionCount probe with 1: netwasm.yml did so until work/nw-gcroots)
+  if (compileCmd !== 'dotnet-standin' && !compileCmd.includes('{stress}')) { console.error('run: the compile command has no {stress} (the collects-at-every-allocation cases need --gc-stress)'); process.exit(2); }
   const standin = compileCmd === 'dotnet-standin';
   const results = readJson(join(work, 'results.json'), {});
   const todo = [];

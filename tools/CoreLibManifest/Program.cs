@@ -55,7 +55,7 @@ static class Libraries
     /// il2wasm's file system, host and sandbox, as the NetWasm suite's library cases expect (IsolatedStorage over the file system).</summary>
     public static readonly Dictionary<string, string> UnixBuilds = new()
     {
-        ["System.IO.IsolatedStorage"] = "unix", ["System.Net.Requests"] = "unix", ["System.Net.WebClient"] = "unix", ["System.Net.Mail"] = "unix",
+        ["System.IO.IsolatedStorage"] = "unix", ["System.Net.Requests"] = "unix", ["System.Net.WebClient"] = "unix", ["System.Net.Mail"] = "unix", ["System.IO.Compression.Brotli"] = "unix",
         // (the platform the host follows: its files read /proc where there is one, and ask the runtime's natives for the host name and the like)
         ["System.Net.NetworkInformation"] = "linux",
     };
@@ -246,6 +246,8 @@ sealed class Manifest
             sb.AppendLine("edit	src/libraries/System.Private.CoreLib/src/System/Buffers/SharedArrayPool.cs	_allTlsBuckets.Add(tlsBuckets, null);	");
             sb.AppendLine("edit	src/libraries/System.Private.CoreLib/src/System/Buffers/SharedArrayPool.cs	Gen2GcCallback.Register(s => ((SharedArrayPool<T>)s).Trim(), this);	");
             sb.AppendLine("edit	src/libraries/System.Private.CoreLib/src/System/Buffers/SharedArrayPool.cs	_allTlsBuckets = new ConditionalWeakTable<SharedArrayPoolThreadLocalArray[], object?>();	_allTlsBuckets = null!;");
+            // inside an inline finalizer, a wait for a Lock the interrupted code holds would never end: reported, and the instance ends (Boundary/FinalizerThread.cs, SPEC 4.4)
+            sb.AppendLine("edit	src/libraries/System.Private.CoreLib/src/System/Threading/Lock.cs	AutoResetEvent waitEvent = WaitEvent ?? CreateWaitEvent(areContentionEventsEnabled);	if (timeoutMs < 0) Il2Wasm.Runtime.FinalizerThread.CheckBlock(_owningThreadId); AutoResetEvent waitEvent = WaitEvent ?? CreateWaitEvent(areContentionEventsEnabled);");
             // a spin lock spins while its thread holds references it borrowed: its pauses are no safe points (Threads.SpinPause)
             sb.AppendLine("edit\tsrc/libraries/System.Private.CoreLib/src/System/Threading/SpinWait.cs\tThread.Sleep(1);\tIl2Wasm.Runtime.Threads.SpinPause(1);");
             sb.AppendLine("edit\tsrc/libraries/System.Private.CoreLib/src/System/Threading/SpinWait.cs\tThread.Sleep(0);\tIl2Wasm.Runtime.Threads.SpinPause(0);");

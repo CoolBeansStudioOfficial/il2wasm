@@ -89,6 +89,8 @@ public sealed partial class IlCompiler
     public void LoadNatives(string path)
     {
         _nativePaths.Add(path);
+        // (the native libraries beside the framework's table: the browser pack's libraries' own, as WebAssembly side modules)
+        FindNativeLibraries([System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path))!]);
         foreach (var raw in File.ReadAllLines(path))
         {
             var line = raw.Trim('\r');
@@ -145,6 +147,8 @@ public sealed partial class IlCompiler
             var lib = Strip(md.Module);
             var entry = string.IsNullOrEmpty(md.Name) ? em.GetName() : md.Name;
             if (_pinvokes.TryGetValue((lib, entry), out var target)) return FunctionFor(CoreByMetadataName(target.type, target.method));
+            // (a runtime-provided library may have more entry points in a WASM build beside the framework: libSystem.IO.Compression.Native's Brotli)
+            if (_libraries.Contains(lib) && LinkedNativeFunction(m, em, md, entry) is { } beside) return beside;
             if (_libraries.Contains(lib)) return Thrower(m, "System", "EntryPointNotFoundException", $"Unable to find an entry point named '{entry}' in shared library '{md.Module}'.");
             if (LinkedNativeFunction(m, em, md, entry) is { } linked) return linked; // (a library shipped as WASM: NativeLibraries.cs)
             Warn(DiagnosticIds.LibraryWithoutWasm, $"P/Invoke into '{md.Module}' ({entry}): the library has no WASM build in {(PackageOf((EcmaModule)em.Module) is { } pkg ? "the package " + pkg : "the assembly " + ((EcmaModule)em.Module).Assembly.GetName().Name)}; the call throws DllNotFoundException", m);
@@ -212,6 +216,13 @@ public sealed partial class IlCompiler
         TypeDesc? T0() => m.Instantiation.Length > 0 ? m.Instantiation[0] : null;
         switch (type + "." + name)
         {
+            // (the assembly of the method that calls it, known here: CoreCLR walks the stack to it. The IR inliner does
+            // not splice a body with this call into another method: Ir/Inline.cs's CallsExecutingAssembly)
+            case "System.Reflection.Assembly.GetExecutingAssembly" when Inline.IsExecutingAssembly(m):
+                _assembliesWanted = true;
+                e.I32(fl.Method.GetTypicalMethodDefinition() is EcmaMethod caller ? AssemblyIndex(caller.Module) : 0);
+                e.Call(FunctionFor(CoreMethod("System.Reflection", "RuntimeAssembly", "OfIndex")));
+                break;
             case "System.Runtime.CompilerServices.Unsafe.AsPointer":
             case "System.Runtime.CompilerServices.Unsafe.AsRef":
                 fl.PushArgs(n); break;
@@ -819,6 +830,8 @@ public sealed partial class IlCompiler
 
     static readonly bool s_noSameArrayMove = Environment.GetEnvironmentVariable("IL2WASM_NO_SAME_ARRAY_MOVE") == "1";
     readonly Dictionary<string, WasmFunction> _arrayFns = new();
+    /// <summary>IL2WASM_NO_CLEAR_IN_ORDER=1: Array.Clear of references releases them all before the zeros (as before).</summary>
+    static readonly bool s_noClearInOrder = Environment.GetEnvironmentVariable("IL2WASM_NO_CLEAR_IN_ORDER") == "1";
 
     /// <summary>A function over an array object, by its type: rank, elem_size, counted, copy, clear.</summary>
     internal WasmFunction ArrayFn(string kind) => _arrayFns.TryGetValue(kind, out var f) ? f : _arrayFns[kind] = Module.AddFunction("rt.array_" + kind, kind switch
@@ -863,6 +876,14 @@ public sealed partial class IlCompiler
                     case "clear" when _groups is { } g2 && g2.IsInsideElements(a):
                         for (int k = 0; k < 3; k++) e.Get(k);
                         e.Call(FunctionFor(CoreMethod("Il2Wasm.Runtime", "Rt", "ArenaArrayClear"))); e.Op(WOp.Return);
+                        break;
+                    case "copy" when LockedElements(et):
+                        EmitLockedCopy(e, a, et, es);
+                        e.Op(WOp.Return);
+                        break;
+                    case "clear" when LockedElements(et) && Kinds.Of(et) == VK.Struct:
+                        EmitLockedStructClear(e, a, et, es);
+                        e.Op(WOp.Return);
                         break;
                     case "copy":
                         // (src, si, dst, di, length, size): the source's elements counted, the destination's old ones
@@ -913,6 +934,11 @@ public sealed partial class IlCompiler
                         Elem(e, 2, 3, es, ArrayDataOffset(a)); Elem(e, 0, 1, es, ArrayDataOffset(a)); e.Get(4); e.I32(es); e.Op(WOp.I32Mul); e.Emit(WOp.MemoryCopy);
                         e.Op(WOp.Return);
                         break;
+                    case "clear" when Kinds.Of(et) == VK.Ref && !s_noClearInOrder:
+                        // (each slot null before its reference is released: Rt.ClearRange)
+                        Elem(e, 0, 1, es, ArrayDataOffset(a)); e.Get(2); e.Call(Rt.ClearRange(et));
+                        e.Op(WOp.Return);
+                        break;
                     case "clear":
                         if (Kinds.Counted(et)) { Elem(e, 0, 1, es, ArrayDataOffset(a)); e.Get(2); e.Call(Rt.Range(et, false)); }
                         Elem(e, 0, 1, es, ArrayDataOffset(a)); e.I32(0); e.Get(2); e.I32(es); e.Op(WOp.I32Mul); e.Emit(WOp.MemoryFill);
@@ -931,6 +957,78 @@ public sealed partial class IlCompiler
             e.Get(0); e.Set(t);
             EmitIdTest(e, t, ids);
         }
+    }
+
+    /// <summary>In the threaded build, an array whose elements hold references another thread may read or store
+    /// (ThreadEscape.MayShareElements; IL2WASM_NO_LOCKED_REFS=1: none): Array.Copy and Clear go through the places'
+    /// locks, reference by reference, as an element's load and store do (rt.load_retain, rt.store_ref). A copy that
+    /// counted the source's references after reading them plainly raced with a store into the source that let the old
+    /// one go: the copy then counted, and kept, a freed object (List.AddRange of a shared array while another thread
+    /// stores into it).</summary>
+    bool LockedElements(TypeDesc et) => ThreadBuild && Environment.GetEnvironmentVariable("IL2WASM_NO_LOCKED_REFS") != "1" && Kinds.Counted(et) && Rt.SharedElements(et);
+
+    /// <summary>rt.array_copy's locked form (src, si, dst, di, length, size): element by element, backwards when the
+    /// ranges overlap with the destination after the source in one array; each reference read and counted under its
+    /// place's lock, exchanged into the destination under its own, the old one released; the bytes between copied.</summary>
+    void EmitLockedCopy(Emitter e, ArrayType a, TypeDesc et, int es)
+    {
+        int k = e.AddLocal(ValType.I32), idx = e.AddLocal(ValType.I32), back = e.AddLocal(ValType.I32), sa = e.AddLocal(ValType.I32), da = e.AddLocal(ValType.I32);
+        var leaves = Kinds.Of(et) == VK.Ref ? [0] : ReferenceLeaves(et).Select(l => l.Off).OrderBy(o => o).ToList();
+        e.Get(0); e.Get(2); e.Op(WOp.I32Eq); e.Get(1); e.Get(3); e.Op(WOp.I32LtS); e.Op(WOp.I32And); e.Set(back);
+        var brk = e.Block(); var loop = e.Loop();
+        e.Get(k); e.Get(4); e.Op(WOp.I32GeU); e.BrIf(brk);
+        e.Get(back); e.If(); e.Get(4); e.I32(1); e.Op(WOp.I32Sub); e.Get(k); e.Op(WOp.I32Sub); e.Set(idx); e.Else(); e.Get(k); e.Set(idx); e.End();
+        e.Get(1); e.Get(idx); e.Op(WOp.I32Add); e.Set(sa); Elem(e, 0, sa, es, ArrayDataOffset(a)); e.Set(sa);
+        e.Get(3); e.Get(idx); e.Op(WOp.I32Add); e.Set(da); Elem(e, 2, da, es, ArrayDataOffset(a)); e.Set(da);
+        int at = 0;
+        void Gap(int to)
+        {
+            if (to <= at) return;
+            e.Get(da); if (at != 0) { e.I32(at); e.Op(WOp.I32Add); }
+            e.Get(sa); if (at != 0) { e.I32(at); e.Op(WOp.I32Add); }
+            e.I32(to - at); e.Emit(WOp.MemoryCopy);
+        }
+        foreach (int off in leaves)
+        {
+            Gap(off);
+            e.Get(da); if (off != 0) { e.I32(off); e.Op(WOp.I32Add); }
+            e.Get(sa); if (off != 0) { e.I32(off); e.Op(WOp.I32Add); }
+            e.Call(LoadRetainFn);
+            e.Call(StoreRefFn); e.Call(Rt.Release);
+            at = off + 4;
+        }
+        Gap(es);
+        e.Get(k); e.I32(1); e.Op(WOp.I32Add); e.Set(k); e.Br(loop);
+        e.End(); e.End();
+    }
+
+    /// <summary>rt.array_clear's locked form for structs with references (a, index, length): each reference exchanged for
+    /// null under its place's lock and released, the bytes between zeroed (a fill over a reference would undo another
+    /// thread's store meanwhile).</summary>
+    void EmitLockedStructClear(Emitter e, ArrayType a, TypeDesc et, int es)
+    {
+        int k = e.AddLocal(ValType.I32), ea = e.AddLocal(ValType.I32);
+        var leaves = ReferenceLeaves(et).Select(l => l.Off).OrderBy(o => o).ToList();
+        var brk = e.Block(); var loop = e.Loop();
+        e.Get(k); e.Get(2); e.Op(WOp.I32GeU); e.BrIf(brk);
+        e.Get(1); e.Get(k); e.Op(WOp.I32Add); e.Set(ea); Elem(e, 0, ea, es, ArrayDataOffset(a)); e.Set(ea);
+        int at = 0;
+        void Gap(int to)
+        {
+            if (to <= at) return;
+            e.Get(ea); if (at != 0) { e.I32(at); e.Op(WOp.I32Add); }
+            e.I32(0); e.I32(to - at); e.Emit(WOp.MemoryFill);
+        }
+        foreach (int off in leaves)
+        {
+            Gap(off);
+            e.Get(ea); if (off != 0) { e.I32(off); e.Op(WOp.I32Add); }
+            e.I32(0); e.Call(StoreRefFn); e.Call(Rt.Release);
+            at = off + 4;
+        }
+        Gap(es);
+        e.Get(k); e.I32(1); e.Op(WOp.I32Add); e.Set(k); e.Br(loop);
+        e.End(); e.End();
     }
 
     /// <summary>The address of element (local i) of the array in local a.</summary>

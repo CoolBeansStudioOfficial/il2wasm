@@ -399,10 +399,14 @@ public readonly record struct TypeSet(IdSet Types, int Cone)
 public enum CountKind : byte { Elided, Plain, Atomic }
 
 /// <summary>A store's lowering (5.3).</summary>
-public enum StoreKind : byte { Plain, Init, Down, Fresh, Iso, PartAttach, PartDetach, UpStore, Link, LinkAt, Move, LastContainer }
+/// <summary>(shift 2) InitAfterTake: the overwrite of a slot whose old value a take moved out (docs/design/SHIFT-2.md 2.4,
+/// 3.2): lowered like Init, no release of the old value.</summary>
+public enum StoreKind : byte { Plain, Init, Down, Fresh, Iso, PartAttach, PartDetach, UpStore, Link, LinkAt, Move, LastContainer, InitAfterTake }
 
-/// <summary>A counted load's kind (2.7, 6.5): a plain load, or rt.load_retain at a shared slot.</summary>
-public enum LoadKind : byte { Plain, LoadRetain }
+/// <summary>A counted load's kind (2.7, 6.5): a plain load, or rt.load_retain at a shared slot. (shift 2) Take: the load
+/// takes the slot's count, no retain; the slot's overwrite is <see cref="StoreKind.InitAfterTake"/> (docs/design/SHIFT-2.md
+/// 2.4, 3.2).</summary>
+public enum LoadKind : byte { Plain, LoadRetain, Take }
 
 /// <summary>An Interlocked/Volatile/volatile. access's kind (6.6).</summary>
 public enum AccessKind : byte { Plain, Atomic }
@@ -443,6 +447,8 @@ public enum RcCategory : byte
 {
     None, ArgKeepAlive, ArgAfterCall, HandOverRelease, OwnedConvention, FlipField, FlipElem, FlipStatic, FlipVar, Generic,
     StoreOld, StoreRetain, Phi, Unwind, Result, Destroy, Group, Part, Runtime, Naive,
+    /// <summary>(shift 2) The counts a take or a move still leaves (docs/design/SHIFT-2.md 3.1), so they show in 9.1.</summary>
+    Take, Move,
 }
 
 // ======================================================================================================== 2.8 per method

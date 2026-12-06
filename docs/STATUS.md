@@ -5,7 +5,8 @@ is open, how to build and check everything, the rules the owner set, and where e
 docs/SPEC.md (read-only: change it only with the owner's say-so).
 
 **Next phase (2026-12-05): read docs/PLAN.md.** It holds the owner's direction (fix root causes through six architectural
-shifts, fanned out wide), how the work runs now, and every branch the 2026-12-05 fleet left (main does not have them yet).
+shifts, fanned out wide), how the work runs now, and every branch the 2026-12-05 fleet left. "Landed on main" below lists
+what the integrator has merged since.
 
 ## What it is
 
@@ -24,6 +25,7 @@ Figures are from the last measured runs (2026-12-04 and the finish-frontend-4 me
 
 | Check | Result |
 |---|---|
+| Integrator's container run (Linux, 4 cores; 2026-12-06, work/integrate ff580a3a) | default 906 passed, checked 907; cycles 144/144 both modes; threads 215/215 shipped, 214 checked. The failures: f144 (Unix ANSI marshalling, fails on main too; nw-corpus has the fix), f131 once under load (.NET's own output: a 30 ms timer against a 5 ms wait), t035 checked (the exit heap check's LifoBlockerNode flake, open item 6). |
 | IL tests, default and checked (`Il2Wasm.IL.Tests`, all) | 650 passed, 2 failed at 89bf75f2; both fixed since (f218 needed the oracle's Microsoft.CSharp; the f199 leak was fixed in finish-frontend-4). CI runs both modes on every push to main. |
 | IL tests `cycles` | 88 passed, 0 failed |
 | IL tests `threads` | 132 passed, 1 failed. The failure was t023_concurrent, a false report from the heap check, fixed in finish-frontend-3. |
@@ -34,6 +36,12 @@ Figures are from the last measured runs (2026-12-04 and the finish-frontend-4 me
 | frames-threads.mjs (same run) | threads scale 1.8x on 2 threads; pchurn/ptree at 4 and 8 threads spike (19 to 60 ms worst) on the 4-core runner, where arithmetic alone scales 2.85x/3.38x; the tree's replace part is 10x NativeAOT's |
 | Self-hosting | il2wasm compiles itself to a 13 MB module, and the self-hosted build's output matches the .NET build's byte for byte (docs/SELFHOST-IL.md) |
 | Determinism | the same module bytes on every run and machine (tools/determinism.sh; SPEC 7) |
+
+## Landed on main (integrator)
+
+| Date | What | Verified |
+|---|---|---|
+| 2026-12-06 | work/integrate: brotli (Brotli over libbrotli as a side module; needs Emscripten at framework build, else Brotli stays PlatformNotSupported), heapcheck-flake, finalizer-identity (SPEC 4.4: finalizer thread 1, main 2), port-a/b/c/d (231 of 233 old conformance programs), nw-gcroots, ci.yml (no CI on work/** pushes), the host writing output whole; and work/uaf-spans (spans and refs into a collection's storage keep the old storage; replaceable chains reloaded by callers; the keeper ring per thread), which replaces a7092221's returned-address keepers (those cost dictionary 1.8x and word_count 2x in bench-ab). Test fixes: f660 and t482 printed what .NET does not fix across OSes (thread ids; Math.Cbrt's last bit). | the run in "State on main"; bench-ab and frames-ab against main within main's own round-to-round noise |
 
 ## Open
 
@@ -50,21 +58,19 @@ The bar is that every NetWasm case passes, apart from timing the spec allows. Op
    - Cases that need native libraries.
 
    `node tools/netwasm-triage.mjs` sorts the failures of the last run.
-2. **Port the rest of tests/Conformance** into the IL tests. 208 of 233 programs are not ported yet (see
-   tests/Conformance/README.md).
+2. **Ported old-suite programs that fail.** 231 of tests/Conformance's 233 programs are ported into the IL tests
+   (072_http and 145_size_hello are not). 20 of the ports are parked in tests/Il2Wasm.IL.Tests/PendingPrograms, which no
+   suite runs, each with its cause in a PENDING line: make one pass, then move it to its suite's directory.
 3. **Leaks still open:** the f69 leak of the self-hosted compiler, and the ParameterInfo leaks in naive mode. Naive
    mode is a measurement mode, not shipped.
 4. **Proofs for the owner:** proof 4 (self-hosting as a product) and proof 5 (the Godot game, tests/Godot,
    tests/Godot/*/README.md). Also open: MSBuild restore in the browser.
-5. **Finalizer thread identity (SPEC 4.4) is not implemented.** Inside an inline finalizer, `Thread.CurrentThread`
-   should report a finalizer thread (ManagedThreadId 2, its own thread statics). A finalizer that would block on a lock
-   the interrupted code holds, or that lets an exception escape, should be reported to the host and end the instance.
-   None of this exists yet (docs/MEMORY-IR.md 6.9).
-6. **Known flake in the exit heap check:** a thread program (c127, t035 on CI's threads job) sometimes reports a
-   `LowLevelLifoSemaphore+LifoBlockerNode` as unreachable while thread-pool workers are still running. The node lives in
-   a waiting worker's thread statics (`t_blockerNode`) and on the semaphore's `_blockerStack`, both of which the check
-   (`Rt.MsReach` in Boundary/Runtime.cs) should see, so a worker's statics are being skipped in some exit race. Not yet
-   diagnosed; it can turn CI's `suites` job red on a run where nothing else is wrong.
+5. **Finalizer thread identity (SPEC 4.4)** is implemented (Boundary/FinalizerThread.cs, docs/MEMORY-IR.md 6.9; tests
+   f660-f664, t660); ids as .NET 11's (finalizer 1, main 2; SPEC 4.4). Open: thread statics of shared canonical code are not exchanged; with
+   threads, a finalizer that waits for a lock held by a thread waiting to run a finalizer waits for ever.
+6. **The exit heap check's LifoBlockerNode flake** is rarer since heapcheck-flake (the workers parked before the mark
+   pass) but not gone: under load (4 test processes on 4 cores) t035 checked reports a `LowLevelLifoSemaphore+LifoBlockerNode`
+   unreachable in about 1 run of 6, on main before the merge as after it (t598 once too). Not yet diagnosed further.
 
 The build cost is a known gap: the self-hosted compiler takes minutes and up to 8 GB to build, against NativeAOT-LLVM's
 80 s. Don't re-measure it as a finding.
@@ -105,10 +111,10 @@ Other checks. The header of each tool says how to run it.
 | `tools/retired-check.mjs` | Fails if the retired compiler comes back. CI runs it first. |
 
 Every suite runs on GitHub; the desk runs single programs only.
-- `ci.yml` (push to main and `work/**`, pull requests): the retired check, then the IL tests sharded over 12 runners
+- `ci.yml` (push to main, pull requests, by hand): the retired check, then the IL tests sharded over 12 runners
   (`IL2WASM_SHARD=i/n`, 6 shards in shipped and checked mode), and cycles and threads in their own jobs. ~15 min.
-  The account runs ~20 jobs at once (GitHub Free): a work/** push runs the shipped build only (9 jobs); main, pull
-  requests and `gh workflow run ci.yml --ref <branch>` (do it before merging) run both. Documentation-only pushes run nothing.
+  The account runs ~20 jobs at once (GitHub Free), so a work/** push runs nothing: agents run the suites in their cloud
+  containers and run `gh workflow run ci.yml --ref <branch>` once, before a merge. Documentation-only pushes run nothing.
 - `netwasm.yml` (run by hand, `-f filter=<regex> -f modes=checked,shipped`): the NetWasm suite on 16 runners with the
   win-x86, win-x64 and linux-x64 oracles; the summary job lists every failure.
 - `bench.yml` (push to main, or by hand on a branch): `bench.mjs`, `frames.mjs` and `frames-threads.mjs` against
@@ -139,12 +145,11 @@ Every suite runs on GitHub; the desk runs single programs only.
 
 ## Unmerged work kept on branches
 
-On 2026-12-05 every branch was checked against main before it was pruned. Four hold work that is not on main and may be
+On 2026-12-05 every branch was checked against main before it was pruned. Three hold work that is not on main and may be
 worth picking up. Each one is based on an older main, so rebase or port it rather than merging it as it is.
 
 | Branch | What it holds |
 |---|---|
-| `claude/nw-sidemodule` | System.IO.Compression.Brotli built from its Unix sources over libbrotli, as a side module on native/libc (BuildCoreLib's NativeLibs step, `tools/native.mjs framework`, f213 on that branch). Main still has Brotli as PlatformNotSupported. This bears on the NetWasm native-library failures. |
 | `claude/csc-lv` | A CsvHelper package probe (`tests/Packages/CsvProbe`) compared with .NET's output. |
 | `claude/churn-phases` | Free by size class (`rt.free<size>`, a speed experiment), churn split into frame scenes, and `IL2WASM_MEMSTATS=1` in netwasm-suite.mjs to keep each case's heap report (a leak audit). |
 | `claude/compile-speed` | Compile-time experiments: a rounds trace, a cap on the cast memo, per-section memory marks, and a converge mode (`IL2WASM_IL_CONVERGE`). |

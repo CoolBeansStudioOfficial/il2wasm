@@ -74,13 +74,14 @@ namespace System.Threading
 
         static bool InUse(int e) => Mem.LoadI32(e + 4) != 0 || Mem.LoadI32(e + 12) != 0;
 
-        /// <summary>Takes the lock if it is free or ours; false if another thread holds it.</summary>
-        static bool TryTake(object obj)
+        /// <summary>Takes the lock if it is free or ours; false if another thread holds it (its owner).</summary>
+        static bool TryTake(object obj, out int owner)
         {
-            int me = Rt.ThreadId();
+            // (the owner: the thread's id, or the finalizer thread's inside an inline finalizer, FinalizerThread)
+            int me = FinalizerThread.MonitorOwner();
             Rt.RuntimeLock();
             int e = Find(Rt.AddressOf(obj), true);
-            int owner = Mem.LoadI32(e + 4);
+            owner = Mem.LoadI32(e + 4);
             bool ok = owner == 0 || owner == me;
             if (ok) { Mem.StoreI32(e + 4, me); Mem.StoreI32(e + 8, Mem.LoadI32(e + 8) + 1); }
             Rt.RuntimeUnlock();
@@ -90,14 +91,21 @@ namespace System.Threading
         /// <summary>Waits until the lock is taken, or the timeout (ms, -1 forever) passes.</summary>
         static bool Take(object obj, int millisecondsTimeout)
         {
-            // (with no other thread the lock is free or ours)
-            if (Rt.SingleThreaded()) return TryTake(obj);
+            // (with no other thread the lock is free or ours, but where a finalizer interrupted its holder: FinalizerThread.CheckBlock)
+            if (Rt.SingleThreaded())
+            {
+                if (TryTake(obj, out int holder)) return true;
+                if (millisecondsTimeout < 0) FinalizerThread.CheckBlock(holder);
+                return false;
+            }
             long end = millisecondsTimeout < 0 ? long.MaxValue : Engine.MonotonicNs() + (long)millisecondsTimeout * 1000000;
             while (true)
             {
                 int g = Atomic.Load32(ref Threads.s_generation);
-                if (TryTake(obj)) return true;
+                if (TryTake(obj, out int owner)) return true;
                 if (millisecondsTimeout == 0 || Engine.MonotonicNs() >= end) return false;
+                // (a finalizer that waits for the thread whose code it interrupted would wait forever)
+                if (millisecondsTimeout < 0) FinalizerThread.CheckBlock(owner);
                 Threads.WaitGenerationHolding(g);
             }
         }
@@ -119,7 +127,7 @@ namespace System.Threading
         public static void Exit(object obj)
         {
             ArgumentNullException.ThrowIfNull(obj);
-            int me = Rt.ThreadId();
+            int me = FinalizerThread.MonitorOwner();
             Rt.RuntimeLock();
             int e = Find(Rt.AddressOf(obj), false);
             if (e == 0 || Mem.LoadI32(e + 4) != me)
@@ -168,7 +176,7 @@ namespace System.Threading
             ArgumentNullException.ThrowIfNull(obj);
             Rt.RuntimeLock();
             int e = Find(Rt.AddressOf(obj), false);
-            bool r = e != 0 && Mem.LoadI32(e + 4) == Rt.ThreadId();
+            bool r = e != 0 && Mem.LoadI32(e + 4) == FinalizerThread.MonitorOwner();
             Rt.RuntimeUnlock();
             return r;
         }
@@ -178,7 +186,7 @@ namespace System.Threading
             ArgumentNullException.ThrowIfNull(obj);
             if (millisecondsTimeout < 0 && millisecondsTimeout != (int)Timeout.Infinite)
                 throw new ArgumentOutOfRangeException(nameof(millisecondsTimeout));
-            int me = Rt.ThreadId(), key = Rt.AddressOf(obj);
+            int me = FinalizerThread.MonitorOwner(), key = Rt.AddressOf(obj);
             Rt.RuntimeLock();
             int e = Find(key, false);
             if (e == 0 || Mem.LoadI32(e + 4) != me)
@@ -231,7 +239,7 @@ namespace System.Threading
             ArgumentNullException.ThrowIfNull(obj);
             Rt.RuntimeLock();
             int e = Find(Rt.AddressOf(obj), false);
-            if (e == 0 || Mem.LoadI32(e + 4) != Rt.ThreadId())
+            if (e == 0 || Mem.LoadI32(e + 4) != FinalizerThread.MonitorOwner())
             {
                 Rt.RuntimeUnlock();
                 throw new SynchronizationLockException();

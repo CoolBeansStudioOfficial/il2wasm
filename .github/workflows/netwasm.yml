@@ -73,7 +73,7 @@ jobs:
           node tools/netwasm-suite.mjs build $C "${F[@]}"
           node tools/netwasm-suite.mjs oracle --oracle-here $C "${F[@]}"
           node tools/netwasm-suite.mjs merge-oracle $C --from "$RUNNER_TEMP/linux-oracle" --as linux-x64
-          node tools/netwasm-suite.mjs run $C "${F[@]}" --modes "${{ inputs.modes }}" --compile "dotnet $CLI {dll} -o {out} --framework $FW {checked}" || true
+          node tools/netwasm-suite.mjs run $C "${F[@]}" --modes "${{ inputs.modes }}" --compile "dotnet $CLI {dll} -o {out} --framework $FW {checked} {stress}" || true
           node tools/netwasm-suite.mjs report $C "${F[@]}" --modes "${{ inputs.modes }}" --show 9999 | tee "$RUNNER_TEMP/report-${{ matrix.shard }}.txt"
           cp "$RUNNER_TEMP"/nw/work-*/results.json "$RUNNER_TEMP/results-${{ matrix.shard }}.json" || true
       - uses: actions/upload-artifact@v4

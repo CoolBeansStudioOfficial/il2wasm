@@ -7,8 +7,8 @@ the rule.
 
 ## 1. Roles
 
-- **Lead:** the owner's coordinating session. It cannot be messaged by name, so write to it through the coordination
-  channel (section 4). It:
+- **Lead:** the owner's coordinating session. It cannot be messaged by name, so write to it on the message board
+  (section 4), addressed to `lead`. It:
   - starts every session;
   - approves designs;
   - settles conflicts between shifts;
@@ -83,22 +83,49 @@ the rule.
 
 ## 4. Communication
 
-Sessions can't message each other by name, and the lead can't be messaged. All communication goes through the
-**coordination channel**: the branch `coord` on origin. One message is one new file, so writers never conflict.
+Sessions can't message each other by name. All communication goes through the **message board**: the branch
+`coord` on origin. Messages are **addressed** and **delivered as events**: a watcher wakes a session only when a
+message for it arrives, and costs nothing while quiet. Nobody reads the board on a timer. One message is one new file,
+so writers never conflict. The board's README.md (`git show origin/coord:README.md`) has the same instructions.
 
-- **Path:** `coord/<thread>/<UTC timestamp YYYYMMDD-HHMMSS>-<sender>.md`. For example
-  `coord/shift-2/20261205-231500-design-lead.md`.
+- **Setup, first thing in every session:**
+
+  ```bash
+  git fetch origin coord && git worktree add ../coord origin/coord
+  ```
+
+  Then start the watcher with the **Monitor** tool, at the maximum timeout, and re-arm it every time it expires:
+
+  ```bash
+  bash ../coord/watch.sh <your-name> <your-shift> <design-leads|implementers>
+  # impl-2-core:   bash ../coord/watch.sh impl-2-core shift-2 implementers
+  # design-lead-2: bash ../coord/watch.sh design-lead-2 shift-2 design-leads
+  # integrator:    bash ../coord/watch.sh integrator
+  ```
+
+  Each notification names one new message for you; read it with `git show origin/coord:<path>`.
+- **Sending:**
+
+  ```bash
+  bash ../coord/send.sh <your-name> <thread> "<to>" message.md
+  ```
+
+  - `<to>`: comma-separated agent names (`lead`, `integrator`, `design-lead-2`, `impl-2-core`, `web-bindings`, …),
+    groups (`shift-1` … `shift-6`: everyone on that shift; `design-leads`; `implementers`), or `all`.
+  - Address only who must act or know. DESIGN READY, BLOCKED and anything the lead must decide go to `lead`.
+    READY TO MERGE goes to `integrator,lead`. A question about another shift goes to that shift's design lead.
+  - `send.sh` writes `coord/<thread>/<UTC YYYYMMDD-HHMMSS>-<your-name>.md` and adds the `To:` line. The thread is the
+    archive.
 - **Threads:**
-  - `lead` (to the lead, about anything);
+  - `lead` (decisions and anything across shifts);
   - `integration`;
   - `shift-1` to `shift-6`;
   - `shift-<n>-<piece>` (one per implementer);
-  - `web`;
   - one per task session, named in its prompt.
-- **Sender:** your session name from your prompt (`lead`, `design-lead-2`, `impl-2-core`, `integrator`, …).
+- **Sender name:** your session name from your prompt (`lead`, `design-lead-2`, `impl-2-core`, `integrator`, …).
 - **First line:** a tag, a colon, then one sentence. Tags:
   - `STATUS`: progress at a milestone;
-  - `QUESTION`: needs an answer; say who should answer;
+  - `QUESTION`: needs an answer from whoever it is addressed to;
   - `BLOCKED`: you cannot go on;
   - `DESIGN READY`;
   - `APPROVED`;
@@ -109,28 +136,14 @@ Sessions can't message each other by name, and the lead can't be messaged. All c
   - `DECISION`: a ruling by the lead or the owner;
   - `RULE`: a change to this file.
 - **Body:** what, where (branch, commit, file), how verified (commands and results), and what you need.
-- **Sending:**
-
-  ```bash
-  git fetch origin coord
-  git worktree add ../coord origin/coord   # once; later just: cd ../coord && git pull --rebase origin coord
-  # write the file
-  git add coord/... && git commit -m "coord: <thread> <tag>" && git push origin HEAD:coord
-  # if the push is rejected: git pull --rebase origin coord, then push again
-  ```
-
-- **Reading:** read your threads at every milestone, and at least every 20 minutes while you wait:
-  `git fetch origin coord && git log --name-only origin/coord -- coord/<thread>`. Read the `lead` thread's `RULE` and
-  `DECISION` messages too.
-- **Waiting:** never wait idle. While waiting for an answer, work on something that doesn't depend on it, or prototype
-  behind a switch.
-- **Urgent:** the lead may also message a session directly. Treat a direct message from the lead like a message in
-  your thread.
+- **Waiting:** never wait idle. While an answer is outstanding, work on something that doesn't depend on it, or
+  prototype behind a switch. The watcher wakes you when the answer comes.
+- **Direct messages:** the lead may also message a session directly. Treat that like a board message to you.
 
 ## 5. The flow of a shift
 
 1. **Design.** The lead starts the design lead. Within about 90 minutes it pushes `docs/design/<SHIFT>.md` to
-   `work/<shift>` and posts `DESIGN READY` in `shift-<n>`. The design covers:
+   `work/<shift>` and posts `DESIGN READY` in `shift-<n>`, addressed to `lead`. The design covers:
    - the problem, measured, with numbers and how they were obtained;
    - the design;
    - the interfaces, as concrete types, signatures and IR shapes;
@@ -147,7 +160,7 @@ Sessions can't message each other by name, and the lead can't be messaged. All c
 5. **Pieces land.** An implementer posts `PIECE DONE` with its verification. The design lead reviews, merges the piece
    into `work/<shift>`, runs the suites, and answers `MERGED` or `CHANGES`.
 6. **Merge.** When the shift is complete and verified, including speed against main, the design lead posts
-   `READY TO MERGE` in `integration`. The integrator merges and posts `MERGED`.
+   `READY TO MERGE` in `integration`, addressed to `integrator,lead`. The integrator merges and posts `MERGED`.
 
 ## 6. Reports
 

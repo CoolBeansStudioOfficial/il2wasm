@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -86,14 +87,12 @@ public enum StoreReason : byte
 {
     /// <summary>No hub of the site is in a cycle-capable component.</summary>
     Acyclic,
-    /// <summary>(d) the container is fresh: nothing refers to it yet.</summary>
-    Fresh,
-    /// <summary>the container is <c>this</c> of a constructor that has not let it out (the construction-only edge).</summary>
-    Construction,
-    /// <summary>(d) the container is a parameter every caller passes a fresh object for.</summary>
-    FreshParameter,
-    /// <summary>(d) the value is an object that refers to nothing.</summary>
-    Iso,
+    /// <summary>No path leads from the value back to the container (docs/design/SHIFT-2.md 2.5): the container is
+    /// detached (fresh, a constructor's own <c>this</c>, a parameter every caller passes fresh), or the value is (an
+    /// object that refers to nothing, a builder's isolated result, or a detached value stored into a container reached
+    /// from a root it cannot be above, by Unique steps), or the container is shallower than the value under one root.
+    /// <see cref="OwnedBy"/> says which (Memory/OwnedStores.cs).</summary>
+    Owned,
     /// <summary>(c) the value was read out of the container.</summary>
     Down,
     /// <summary>(c) the value is fresh and holds only what was read out of the container.</summary>
@@ -107,6 +106,15 @@ public enum StoreReason : byte
     /// <summary>The run-time fallback: nothing proves the store.</summary>
     Fallback,
 }
+
+/// <summary>Which case proved an <see cref="StoreReason.Owned"/> store (docs/design/SHIFT-2.md 2.5; Memory/OwnedStores.cs).
+/// Container, Construction and Parameter: the container is detached (no heap slot refers to it), so nothing the value
+/// reaches is it (MEMORY-IR 5.2 (d): the old Fresh, Construction and FreshParameter). Isolated: the value is detached and
+/// refers to nothing (the old Iso). Tree: the value is a call's detached result whose structure holds only what the call
+/// made, used by this store alone (speed-tree's tree stores). Root: the value is detached and the container is reached
+/// from a root that is not below it by Unique, owning steps (the detached-root rule). Depth: value and container have
+/// paths from one root by Unique, owning steps, the container's shorter (the depth rule).</summary>
+public enum OwnedBy : byte { None, Container, Construction, Parameter, Isolated, Tree, Root, Depth }
 
 /// <summary>The List&lt;T&gt; methods whose calls a part list wraps (they add or remove an element where the owner is known).</summary>
 internal static class PartListNames { public static readonly HashSet<string> Wrapped = ["Add", "Insert", "set_Item", "RemoveAt", "Remove", "Clear"]; }
@@ -134,6 +142,10 @@ public sealed class GroupFacts
     internal readonly Dictionary<FieldDesc, (FieldDesc Up, TypeDesc ListType)> PartLists = new();
     internal readonly HashSet<FieldDesc> ListUps = new();
     internal readonly HashSet<TypeDesc> PartListTypes = new();
+    /// <summary>Each hub of a cycle-capable component that still closes a cycle after every proof: its group (as
+    /// <see cref="SccOf"/> numbers it), its name as the trace prints it, why it closes, and its proven and total stores. Only
+    /// recorded; shift 5's split check reads it (GroupSplit.cs, IL2WASM_GROUPS_SPLIT).</summary>
+    public readonly List<(int Group, string Hub, string? Why, int Proven, int Stores)> ClosingHubs = new();
     /// <summary>Kind queries for a method the analysis did not see (a late import): answered conservatively.</summary>
     public int Late;
     public long Ms;
@@ -179,7 +191,7 @@ public sealed class GroupFacts
         if (Knows(m, n)) return StoreKind.Plain;
         // (a method the analysis did not see: a store into a slot that may be a group's links)
         if (!AnyCycles) return StoreKind.Plain;
-        Late++;
+        System.Threading.Interlocked.Increment(ref Late);
         return n.Op is Opc.StFld && n.A.Length > 0 && n.A[0].Kind == VK.Ref || n.Op == Opc.StElem ? StoreKind.Link
             : n.Op == Opc.Call ? StoreKind.Move : StoreKind.LinkAt;
     }
@@ -190,6 +202,10 @@ public sealed partial class ProgramSolution
     /// <summary>The cycle groups (Groups.cs), once computed for this solve.</summary>
     public GroupFacts? GroupFacts { get; private set; }
     static readonly bool s_simpleGroups = Environment.GetEnvironmentVariable("IL2WASM_SIMPLE_GROUPS") == "1";
+    /// <summary>IL2WASM_NO_MOVE_ROLES=1: the runtime's item moves (Rt.MoveRange, MoveRotated, GrowInto) let a fresh array out, as before.</summary>
+    static readonly bool s_noMoveRoles = Environment.GetEnvironmentVariable("IL2WASM_NO_MOVE_ROLES") == "1";
+    /// <summary>IL2WASM_NO_HOLDS_CALLS=1: FreshBelow ignores the calls that fill its fresh value (unsound, as before: c230).</summary>
+    static readonly bool s_noHoldsCalls = Environment.GetEnvironmentVariable("IL2WASM_NO_HOLDS_CALLS") == "1";
 
     // ------------------------------------------------------------------ the type sets' side (TypeSets.cs's state)
 
@@ -246,6 +262,9 @@ public sealed partial class ProgramSolution
         if (!s_simpleGroups) StoreKinds.Provider ??= (sol, constructed) => !HasGroupRuntime(constructed) ? NoGroups.Instance
             : sol?.GroupFacts is { } gf ? new GroupFactsAdapter(gf) : SimpleGroups.Build(sol, constructed);
         GroupFacts = null;
+        // (the solution is frozen when the solve ends and lowering reads it on several threads: the whole-program
+        // reflection flag is computed here, never on first read during lowering)
+        _ = ReflectionSetsFields;
         if (Groups.Off || !TypeSetsSolved) return;
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var g = new GroupBuilder(this);
@@ -257,7 +276,7 @@ public sealed partial class ProgramSolution
     }
 
     /// <summary>The graph, the per-body proofs, the components and the kinds.</summary>
-    sealed class GroupBuilder
+    sealed partial class GroupBuilder
     {
         readonly ProgramSolution S;
         readonly TypeDesc[] _all;
@@ -313,7 +332,7 @@ public sealed partial class ProgramSolution
             if (_setNodes.TryGetValue(s, out int n)) return n;
             n = NewNode();
             _setNodes[s] = n;
-            foreach (int t in s.Items) Edge(n, t);
+            foreach (int t in s.Items) if (IdNode(t) is int tn && tn >= 0) Edge(n, tn);
             return n;
         }
 
@@ -349,9 +368,69 @@ public sealed partial class ProgramSolution
             {
                 if (s_noDeclaredFilter) return SetNode(ids);
                 var cone = new HashSet<int>(ConeIds(declared));
-                return SetNode(S.Pool.Of(ids.Items.ToArray().Where(cone.Contains)));
+                return SetNode(S.Pool.Of(ids.Items.ToArray().Where(x => InCone(cone, x))));
             }
             return ConeNode(declared);
+        }
+
+        // ---- shift 5's hook E (docs/design/SHIFT-5.md 2.2a, Memory/DelegateSites.cs): a delegate value's set may hold
+        // pseudo-type ids (a delegate type D with one target type), after the constructed types' ids. Each gets a node of its
+        // own that has D's slots but its own target hub, whose edges go to that target type only; a set's pseudo id points
+        // at that node. Off unless ProgramSolution.DelegatePseudoOn (and the delegate model) is on; with no pseudo-types
+        // nothing changes.
+
+        readonly Dictionary<int, int> _pseudoNode = new();     // pseudo id -> its node
+        readonly Dictionary<int, int> _pseudoType = new();     // its node -> D's type index
+        Dictionary<TypeDesc, int>? _typeIndex;
+
+        int TypeIndex(TypeDesc t)
+        {
+            if (_typeIndex == null) { _typeIndex = new(); for (int i = 0; i < N; i++) _typeIndex.TryAdd(_all[i], i); }
+            return _typeIndex.TryGetValue(t, out int r) ? r : -1;
+        }
+
+        /// <summary>The node a set's id stands for: a type's own, a pseudo-type's (its delegate type's when the delegate
+        /// model has no node for it), -1 for none.</summary>
+        int IdNode(int id) => id < N ? id : _pseudoNode.TryGetValue(id, out int n) ? n : S.DelegateOfPseudo(id) is { } d ? TypeIndex(d) : -1;
+
+        /// <summary>A set's id is admitted by a declared type's cone (a pseudo-type id by its delegate type).</summary>
+        bool InCone(HashSet<int> cone, int id) => cone.Contains(id) || id >= N && S.DelegateOfPseudo(id) is { } d && cone.Contains(TypeIndex(d));
+
+        /// <summary>The pseudo-types' nodes, before the graph is built (so the sets' nodes can point at them).</summary>
+        void PseudoNodes()
+        {
+            if (!ProgramSolution.DelegatePseudoOn || !S.DelegateModelOn) return;
+            foreach (var (p, d, _) in S.DelegatePseudoTypes)
+            {
+                int di = TypeIndex(d);
+                if (di < 0 || _pseudoNode.ContainsKey(p)) continue;
+                int n = NewNode();
+                _pseudoNode[p] = n;
+                _pseudoType[n] = di;
+            }
+        }
+
+        /// <summary>Each pseudo-type's node gets its delegate type's slots, but its own target hub, to its target type only.</summary>
+        void FillPseudoNodes()
+        {
+            if (_pseudoNode.Count == 0) return;
+            foreach (var (p, d, t) in S.DelegatePseudoTypes)
+            {
+                if (!_pseudoNode.TryGetValue(p, out int n) || _adj[n].Count > 0) continue;
+                int di = _pseudoType[n];
+                FieldDesc? target = null;
+                foreach (int e in _adj[di].ToList())
+                {
+                    if (_hubOfNode[e] is { Kind: HubKind.Field, DelegateType: not null, Field: { } tf } dh && dh.DelegateType == d && tf.GetName() == "_target") { target = tf; continue; }
+                    Edge(n, e);
+                }
+                if (target == null) continue;
+                int ti = t == null ? -1 : TypeIndex(t);
+                var th = NewHub(HubKind.Field, "delegate target of " + StableKey.Of(d) + " to " + (t == null ? "none" : StableKey.Of(t)), ti);
+                th.Field = target; th.Type = target.FieldType; th.DelegateType = d;
+                (_delegateFieldHubs.TryGetValue(target, out var l) ? l : _delegateFieldHubs[target] = []).Add(th);
+                Edge(n, th.Node);
+            }
         }
 
         /// <summary>A struct's references, as one pass-through node: its reference fields' targets, its struct fields'.</summary>
@@ -474,7 +553,7 @@ public sealed partial class ProgramSolution
                             IdSet? hs = S.HoldsIds(hk);
                             if (hs is { } hsv && S.HoldsIds(TypeSets_HolderKey(f, int.MaxValue)) is { } wild) hs = S.Pool.Join(hsv, wild); else hs = null;
                             int ht;
-                            if (hs is { } hsx) { var cone = new HashSet<int>(ConeIds(f.FieldType)); ht = SetNode(S.Pool.Of(hsx.Items.ToArray().Where(cone.Contains))); }
+                            if (hs is { } hsx) { var cone = new HashSet<int>(ConeIds(f.FieldType)); ht = SetNode(S.Pool.Of(hsx.Items.ToArray().Where(x => InCone(cone, x)))); }
                             else ht = ConeNode(f.FieldType);
                             var phub = NewHub(HubKind.Field, StableKey.Of(f) + "@" + StableKey.Of(t), ht);
                             phub.Field = f; phub.Type = f.FieldType; phub.DelegateType = t;
@@ -526,6 +605,8 @@ public sealed partial class ProgramSolution
             public bool Unknown;
             public TypeDesc? ValueType;
             public StoreReason Reason = StoreReason.Fallback;
+            /// <summary>The case of an Owned store (SHIFT-2.md 2.5).</summary>
+            public OwnedBy Owned;
             public StoreKind Kind = StoreKind.Plain;
             /// <summary>The container object and the value (SSA), and whether the value was fresh at the store: what the
             /// part and up-reference proofs pair (5.2 a, b).</summary>
@@ -620,9 +701,10 @@ public sealed partial class ProgramSolution
 
         void ScanBodies()
         {
-            _reflectionSets = S.Methods.Items.Any(m => m.GetName().StartsWith("SetValue", StringComparison.Ordinal) && DerivesFrom(m.OwningType, "System.Reflection", "FieldInfo"));
+            // (shift 5's hook A, Memory/ReflectWrites.cs: the fields reflection can set, when a setter is reached)
+            _reflectionSets = S.ReflectionSetsFields;
             if (_reflectionSets)
-                foreach (var h in _fieldHubs.Values) Close(h, "reflection can set fields (FieldInfo.SetValue reached)");
+                foreach (var h in _fieldHubs.Values) if (S.ReflectionSettable(h.Field!)) Close(h, "reflection can set fields (FieldInfo.SetValue reached)");
             foreach (var h in _fieldHubs.Values) if (S.KeyWrittenThrough(FKey(h.Field!)) || h.Struct && h.Type != null && LeafWrittenThrough(h.Type, 0)) Close(h, "a store through an address");
             foreach (var (at, h) in _elemHubs) if (S.KeyWrittenThrough(MemKey.Elem(((ArrayType)at).ElementType))) Close(h, "a store through an address");
             // (the delegates' fields: lowering stores them when it creates one, into the new delegate)
@@ -730,7 +812,7 @@ public sealed partial class ProgramSolution
                 if (!IsOwnedCandidate(f)) continue;
                 if (h.Closing && h.Why != null && !h.Why.StartsWith("an unproven store")) OwnedBad(f, h.Why);
                 if (h.AddressEscaped) OwnedBad(f, "its address escapes");
-                if (_reflectionSets) OwnedBad(f, "reflection");
+                if (S.ReflectionSettable(f)) OwnedBad(f, "reflection");
             }
             // (badness spreads over the dependencies)
             var work = new Queue<FieldDesc>(_ownedBad.Where(e => e.Value != null).Select(e => e.Key));
@@ -979,7 +1061,7 @@ public sealed partial class ProgramSolution
 
         // ------------------------------------------------------------------ one body
 
-        sealed class BodyScan
+        sealed partial class BodyScan
         {
             readonly GroupBuilder G;
             readonly MethodDesc M;
@@ -1224,14 +1306,12 @@ public sealed partial class ProgramSolution
                     s.ValueFresh = v != null && atSite != null && atSite.TryGetValue((s.N, v), out var vff) && vff.Fresh;
                     s.BaseFresh = bo != null && atSite != null && atSite.TryGetValue((s.N, bo), out var bff) && bff.Fresh;
                     s.Reason = StoreReason.Fallback;
+                    s.Owned = OwnedBy.None;
                     if (s.Shape != Shape.Move && (v == null || v.Op == Opc.LdNull)) { s.Reason = StoreReason.Null; continue; }
                     if (s.Unknown) continue;
-                    if (Groups.FreshBreak && bo != null) { s.Reason = StoreReason.Fresh; continue; }
-                    if (bo != null && atSite != null && atSite.TryGetValue((s.N, bo), out var cf) && cf.Fresh && !Groups.NoFresh && v != bo)
-                    { s.Reason = bo == self ? StoreReason.Construction : bo.Op == Opc.Arg ? StoreReason.FreshParameter : StoreReason.Fresh; continue; }
+                    // (the Owned store's detached cases, Memory/OwnedStores.cs: the container, then an isolated value)
+                    if (OwnedDetached(s, bo, v, self, atSite) is var by and not OwnedBy.None) { s.Reason = StoreReason.Owned; s.Owned = by; continue; }
                     if (v == null) continue;
-                    if (v != bo && atSite != null && atSite.TryGetValue((s.N, v), out var vf) && vf.Fresh && (vf.Empty || Groups.IsoBreak) && !Groups.NoIso)
-                    { s.Reason = StoreReason.Iso; continue; }
                     if (!Groups.NoPersistent && PersistentValue(v, 0)) { s.Reason = StoreReason.Persistent; continue; }
                     if (bo != null && s.N.Op == Opc.StFld && v.Kind == VK.Ref && !Groups.NoReversal && IsReversal(s, bo, v)) { s.Reason = StoreReason.Reversal; continue; }
                     if (bo != null && !Groups.NoDown && v.Kind == VK.Ref)
@@ -1242,6 +1322,9 @@ public sealed partial class ProgramSolution
                         // (a fresh value that holds only what was read out of the container: it goes just below it)
                         if (v != bo && atSite != null && atSite.TryGetValue((s.N, v), out var bf) && bf.Fresh && HoldsOnlyBelow(v, bo)) { s.Reason = StoreReason.FreshBelow; continue; }
                     }
+                    // (the Owned store's cases that read the ownership facts, Memory/OwnedStores.cs: a builder's isolated result,
+                    // the detached root, the depth)
+                    if (OwnedSteps(s, bo, v, atSite) is var by2 and not OwnedBy.None) { s.Reason = StoreReason.Owned; s.Owned = by2; continue; }
                 }
             }
 
@@ -1454,6 +1537,12 @@ public sealed partial class ProgramSolution
                                 // (Array.Copy reads its source and stores into its destination: it keeps both in)
                                 if (role == 2) st[o] = false;
                                 continue;
+                            case Opc.Call when !s_noMoveRoles && n.X is MethodDesc mc && MoveRole(mc, j) is int mrole && mrole > 0 && (mrole != 2 || !IsGrowInto(mc) || GrowIntoReturns(n)):
+                                // (the runtime's moves of a list's items, Rt.MoveRange, MoveRotated and GrowInto: as Array.Copy, the
+                                // destination filled; GrowInto also stores the destination into its container's slot, so its
+                                // destination stays in only when a call that did so returns at once)
+                                if (mrole >= 2) st[o] = false;
+                                continue;
                         }
                         st.Remove(o);
                     }
@@ -1486,6 +1575,47 @@ public sealed partial class ProgramSolution
                         return v.A.Length > 0;
                     default: return false;
                 }
+            }
+
+            /// <summary>The runtime's item moves (Il2Wasm.Runtime.Rt): MoveRange(from, i, to, j, n), MoveRotated(from, head, to, n),
+            /// GrowInto(container, old, fresh, n): 1 for the source, 2 for the destination, 3 for GrowInto's container, 0 else.</summary>
+            internal static int MoveRole(MethodDesc m, int j)
+            {
+                if (m.OwningType is not MetadataType { } t || t.GetName() != "Rt" || t.GetNamespace() != "Il2Wasm.Runtime" || !m.Signature.IsStatic) return 0;
+                return (m.GetName(), m.Signature.Length, j) switch
+                {
+                    ("MoveRange", 5, 0) or ("MoveRotated", 4, 0) or ("GrowInto", 4, 1) => 1,
+                    ("MoveRange", 5, 2) or ("MoveRotated", 4, 2) or ("GrowInto", 4, 2) => 2,
+                    ("GrowInto", 4, 0) => 3,
+                    _ => 0,
+                };
+            }
+
+            static bool IsGrowInto(MethodDesc m) => m.GetName() == "GrowInto" && MoveRole(m, 0) == 3;
+
+            /// <summary>The call's result (GrowInto's: true when it moved the items and stored the new array) is only a
+            /// branch's condition, and the way it takes on true is a block that only returns, with no value.</summary>
+            bool GrowIntoReturns(Node call)
+            {
+                Node? cond = null; bool onTrue = true;
+                foreach (var (u, j) in UsersOf(call))
+                {
+                    if (u.Op is Opc.Retain or Opc.Release) continue;
+                    if (cond != null) return false;
+                    if (u.Op == Opc.BrIf) { cond = u; continue; }
+                    if (u.Op == Opc.Cmp && u.A.Length == 2 && u.A[1 - j].Op == Opc.Const && u.A[1 - j].I == 0 && (CmpOp)u.Sub is CmpOp.Eq or CmpOp.Ne)
+                    {
+                        var us = UsersOf(u).Where(x => x.Item1.Op is not (Opc.Retain or Opc.Release)).ToList();
+                        if (us.Count != 1 || us[0].Item1.Op != Opc.BrIf) return false;
+                        onTrue = (CmpOp)u.Sub == CmpOp.Ne;
+                        cond = us[0].Item1;
+                        continue;
+                    }
+                    return false;
+                }
+                if (cond == null || cond.Block.Succs.Count != 2 || cond.Block.Term != cond) return false;
+                var to = cond.Block.Succs[onTrue ? 0 : 1];
+                return to.Phis.Count == 0 && to.Code.Count == 1 && to.Code[0] is { Op: Opc.Ret, A.Length: 0 } && to.Preds.Count == 1;
             }
 
             /// <summary>Array.Copy and Array.ConstrainedCopy: 1 for the source array argument, 2 for the destination, 0 else.</summary>
@@ -1535,6 +1665,29 @@ public sealed partial class ProgramSolution
                 }
                 foreach (var (u, j) in UsersOf(v))
                 {
+                    // (the uses that fill the object while the flow keeps it fresh: a call that keeps its object in may store
+                    // anything into it; Array.Copy into it stores the source's elements, below x only when the source is x or
+                    // read out of it. IL2WASM_NO_HOLDS_CALLS=1: as before, unsound, c230)
+                    if (!s_noHoldsCalls && u.Op == Opc.Call && u.X is MethodDesc uc)
+                    {
+                        int mr = s_noMoveRoles ? 0 : MoveRole(uc, j);
+                        if (mr == 3) return false;
+                        if (mr == 2)
+                        {
+                            int sb2 = 64;
+                            if (u.A.Length <= 1 || Steps(u.A[IsGrowInto(uc) ? 1 : 0], x, new HashSet<Node>(), ref sb2) >= Inf) return false;
+                            continue;
+                        }
+                        if (ArrayCopyRole(uc, j) == 2)
+                        {
+                            int si = uc.Signature.Length == 3 || uc.Signature.Length == 5 ? 0 : -1;
+                            if (si < 0 || u.A.Length <= si) return false;
+                            int sb = 64;
+                            if (Steps(u.A[si], x, new HashSet<Node>(), ref sb) >= Inf) return false;
+                            continue;
+                        }
+                        if (j == 0 && u.Sub == (byte)CallKind.Direct && G.KeepsArg0(uc)) return false;
+                    }
                     if (j != 0 || u.Op is not (Opc.StFld or Opc.StElem)) continue;
                     var w = u.Op == Opc.StFld ? u.A[1] : u.A[2];
                     if (w.Op == Opc.LdNull || w.Kind is not (VK.Ref or VK.Struct)) continue;
@@ -1695,7 +1848,7 @@ public sealed partial class ProgramSolution
             if (Environment.GetEnvironmentVariable("IL2WASM_NO_DELEGATE_FIELD_TARGETS") == "1") return null;
             EnsureDelegateFieldIndex();
             if (!_delegateFieldStores!.TryGetValue(f, out var stores) || stores.Count == 0) return null;
-            if (S.KeyWrittenThrough(FKey(f)) || _reflectionSets) return null;
+            if (S.KeyWrittenThrough(FKey(f)) || S.ReflectionSettable(f)) return null;
             IdSet acc = IdSet.Empty;
             foreach (var (m, v) in stores)
             {
@@ -1986,7 +2139,7 @@ public sealed partial class ProgramSolution
             {
                 int x = work.Pop();
                 if (!seen.Add(x)) continue;
-                if (x < N) { r.Add(x); if (r.Count > limit) return null; continue; }
+                if (x < N || _pseudoType.TryGetValue(x, out int pt) && (x = pt) >= 0) { r.Add(x); if (r.Count > limit) return null; continue; }
                 if (_hubOfNode[x] != null) continue;
                 foreach (int y in _adj[x]) work.Push(y);
             }
@@ -2038,7 +2191,7 @@ public sealed partial class ProgramSolution
 
         void DetectParts()
         {
-            if (Groups.NoParts || _reflectionSets) return;
+            if (Groups.NoParts) return;
             var tried = new HashSet<Hub>();
             for (bool again = true; again;)
             {
@@ -2060,6 +2213,8 @@ public sealed partial class ProgramSolution
                                 { if (slot == null) slot = f; else if (slot != f) { ok = false; break; } }
                     }
                     if (!ok || slot == null || slot == u.Field || PartUp.ContainsKey(slot) || PartUp.ContainsValue(u.Field)) continue;
+                    // reflection may set either field (a part's invariant spans both, so one settable field breaks it)
+                    if (S.ReflectionSettable(slot) || S.ReflectionSettable(u.Field)) { if (Groups.Trace == "2") Console.Error.WriteLine($"groups: part rejected: reflection ({StableKey.Of(slot)} <- {StableKey.Of(u.Field)})"); continue; }
                     if (!_fieldHubs.TryGetValue(slot, out var d) || d.AddressEscaped || d.Struct) continue;
                     // every object the slot can hold is a part (has the Up field)
                     var td = TargetTypes(d, 64);
@@ -2115,7 +2270,7 @@ public sealed partial class ProgramSolution
 
         void DetectPartLists()
         {
-            if (Groups.NoPartLists || _reflectionSets) return;   // (as part pairs: the part protocol is not atomic)
+            if (Groups.NoPartLists) return;
             var tried = new HashSet<Hub>();
             foreach (var u in _hubs.ToList())
             {
@@ -2135,6 +2290,8 @@ public sealed partial class ProgramSolution
                 }
                 if (!ok || slot == null || PartLists.ContainsKey(slot) || !_fieldHubs.TryGetValue(slot, out var d) || d.AddressEscaped || d.Struct) continue;
                 var listType = (MetadataType)slot.FieldType;
+                // reflection may set the slot, the Up field or the list's own fields (as part pairs: the part protocol is not atomic)
+                if (S.ReflectionSettable(slot) || S.ReflectionSettable(u.Field) || ListFields(listType).Any(S.ReflectionSettable)) { Why("reflection"); continue; }
                 int lti = Array.IndexOf(_all, listType);
                 if (lti < 0) { Why("the list type is not constructed"); continue; }
                 // the slot is stored only a new list or null
@@ -2199,6 +2356,12 @@ public sealed partial class ProgramSolution
                 PartLists[slot] = (u.Field, listType);
                 foreach (int i in parts) PartTypes.Add((_all[i], u.Field));
             }
+        }
+
+        IEnumerable<FieldDesc> ListFields(MetadataType listType)
+        {
+            for (DefType? b = listType; b != null; b = b.BaseType)
+                foreach (var f in InstanceFields(b)) yield return f;
         }
 
         static void Why(string why) { if (Groups.Trace == "2") Console.Error.WriteLine("groups: part list rejected: " + why); }
@@ -2362,8 +2525,10 @@ public sealed partial class ProgramSolution
         {
             var facts = new GroupFacts(S);
             var clock = System.Diagnostics.Stopwatch.StartNew();
+            PseudoNodes();
             BuildGraph();
             AddDependents();
+            FillPseudoNodes();
             // (measurement only, unsound: IL2WASM_GROUPS_CUT="hubname;hubname": the edges out of the hubs whose names contain these are dropped)
             if (Environment.GetEnvironmentVariable("IL2WASM_GROUPS_CUT") is { Length: > 0 } cut)
                 foreach (var h in _hubs) if (cut.Split(';').Any(c => h.Name.Contains(c, StringComparison.Ordinal))) { _edges -= _adj[h.Node].Count; _adj[h.Node].Clear(); }
@@ -2381,7 +2546,7 @@ public sealed partial class ProgramSolution
             long sccMs = clock.ElapsedMilliseconds - graphMs - scanMs;
             // (the groups numbered by their smallest type id: the numbers do not depend on the order the search met them)
             var capableComps = Enumerable.Range(0, _members.Count).Where(c => _capable[c])
-                .Select(c => (c, types: _members[c].Where(m => m < N).OrderBy(m => m).ToList())).Where(x => x.types.Count > 0)
+                .Select(c => (c, types: _members[c].Select(m => m < N ? m : _pseudoType.GetValueOrDefault(m, -1)).Where(m => m >= 0).Distinct().OrderBy(m => m).ToList())).Where(x => x.types.Count > 0)
                 .OrderBy(x => x.types[0]).ToList();
             var number = new Dictionary<int, int>();
             foreach (var (c, types) in capableComps)
@@ -2392,6 +2557,8 @@ public sealed partial class ProgramSolution
             foreach (var h in _hubs)
             {
                 if (!HubCapable(h)) continue;
+                // (shift 5's split check reads the closing hubs, GroupSplit.cs)
+                if (h.Closing && number.TryGetValue(_comp[h.Node], out int gn)) facts.ClosingHubs.Add((gn, h.Name, h.Why, h.Proven, h.Stores));
                 if (h.Kind == HubKind.Field) facts.CyclicFieldSet.Add(h.Field!);
                 else if (h.Kind is HubKind.Elem or HubKind.MdElem) facts.CyclicElementSet.Add(((ArrayType)h.Type!).ElementType);
                 else if (h.Kind == HubKind.Box) facts.CyclicBoxSet.Add(h.Type!);
@@ -2412,7 +2579,7 @@ public sealed partial class ProgramSolution
                     // object is a plain counted reference, as Memory/StoreKinds.cs's contract has it)
                     Shape.Address when !s.Unknown && s.Hubs.Length > 0 && s.Hubs.All(h => h.Struct) => StoreKind.Plain,
                     Shape.Address => StoreKind.LinkAt,
-                    _ => s.Reason switch { StoreReason.Fresh or StoreReason.Construction => StoreKind.Fresh, StoreReason.Iso => StoreKind.Iso, _ => StoreKind.Link },
+                    _ => s.Owned switch { OwnedBy.Container or OwnedBy.Construction => StoreKind.Fresh, OwnedBy.Isolated => StoreKind.Iso, _ => StoreKind.Link },
                 };
                 if (!facts.Kinds.TryGetValue(s.M, out var ks)) facts.Kinds[s.M] = ks = new();
                 ks[s.N.Id] = (s.Kind, s.N.Op);
@@ -2423,6 +2590,8 @@ public sealed partial class ProgramSolution
             foreach (var m in S_Analyzed) facts.Analyzed.Add(m);
             foreach (var (m, c) in _nodeCounts) facts.NodeCounts[m] = c;
             if (Groups.Trace != null) facts.Report = Report(capableComps, graphMs, scanMs, sccMs) + $"groups: {PartUp.Count} part pairs ({string.Join(", ", PartUp.Select(kv => StableKey.Of(kv.Key) + " <- " + StableKey.Of(kv.Value)))})\n";
+            // (shift 5's hook D: the split check, a no-op unless IL2WASM_GROUPS_SPLIT is set)
+            GroupSplit.Check(S, facts);
             return facts;
         }
 
@@ -2836,6 +3005,7 @@ public sealed partial class ProgramSolution
             string Share(int n) => total == 0 ? "0" : (100.0 * n / total).ToString("F1") + "%";
             var byReason = _sites.GroupBy(s => s.Reason).OrderBy(g => g.Key).Select(g => $"{g.Key} {g.Count()} ({Share(g.Count())})");
             sb.Append($"groups: {total} store sites by reason: {string.Join(", ", byReason)}\n");
+            sb.Append(OwnedReport());
             var byKind = _sites.GroupBy(s => s.Kind).OrderBy(g => g.Key).Select(g => $"{g.Key} {g.Count()} ({Share(g.Count())})");
             sb.Append($"groups: by kind: {string.Join(", ", byKind)}; fallback (Link, LinkAt, Move) {Share(_sites.Count(s => s.Kind is StoreKind.Link or StoreKind.LinkAt or StoreKind.Move))}\n");
             var inCap = _sites.Where(s => s.Kind != StoreKind.Plain).ToList();
@@ -2870,7 +3040,7 @@ public sealed partial class ProgramSolution
 
         public void Dump(string file)
         {
-            var lines = _sites.Select(s => $"{StableKey.Of(s.M)} v{s.N.Id} {s.N.Op} {s.Kind} {s.Reason}").OrderBy(l => l, StringComparer.Ordinal);
+            var lines = _sites.Select(s => $"{StableKey.Of(s.M)} v{s.N.Id} {s.N.Op} {s.Kind} {s.Reason}{(s.Owned != OwnedBy.None ? ":" + s.Owned : "")}").OrderBy(l => l, StringComparer.Ordinal);
             var sb = new StringBuilder("# groups\n");
             foreach (var h in _hubs.OrderBy(h => h.Name, StringComparer.Ordinal)) sb.Append($"hub {h.Name} closing={h.Closing} capable={HubCapable(h)} escaped={h.AddressEscaped} {h.Why}\n");
             foreach (var l in lines) sb.Append(l).Append('\n');
@@ -2895,7 +3065,7 @@ public sealed class GroupFactsAdapter : IGroupFacts
 {
     readonly GroupFacts _g;
     readonly List<TypeDesc> _cycleTypes;
-    readonly Dictionary<TypeDesc, bool> _addr = new();
+    readonly ConcurrentDictionary<TypeDesc, bool> _addr = new();   // (lowering reads these on several threads: each answer is a pure function of its key)
 
     public GroupFactsAdapter(GroupFacts g)
     {
@@ -2967,15 +3137,13 @@ public sealed class GroupFactsAdapter : IGroupFacts
     StoreKind Linked(MethodDesc m, Node n, StoreKind k) => k == StoreKind.Fresh && !s_noFreshLinks && _g.Knows(m, n) ? StoreKind.Fresh : StoreKind.Link;
     static readonly bool s_noFreshLinks = Environment.GetEnvironmentVariable("IL2WASM_NO_FRESH_LINKS") == "1";
 
-    readonly Dictionary<TypeDesc, bool> _arrays = new();
+    readonly ConcurrentDictionary<TypeDesc, bool> _arrays = new();
     static readonly bool s_trustAddressKinds = Environment.GetEnvironmentVariable("IL2WASM_TRUST_ADDRESS_KINDS") == "1";
 
     bool ArrayMayLink(TypeDesc? staticType)
     {
         if (staticType == null) return AnyArray;
-        if (_arrays.TryGetValue(staticType, out var r)) return r;
-        r = _cycleTypes.Any(c => c is ArrayType && c.CanCastTo(staticType));
-        return _arrays[staticType] = r;
+        return _arrays.GetOrAdd(staticType, t => _cycleTypes.Any(c => c is ArrayType && c.CanCastTo(t)));
     }
 
     /// <summary>(the dependent hub, 5.5: any member can be a dependent's target; the lowering visits a member's
@@ -2985,8 +3153,6 @@ public sealed class GroupFactsAdapter : IGroupFacts
     public bool AddressStoreMayLink(TypeDesc valueType)
     {
         if (!Any || Il2Wasm.IL.Ir.Kinds.Of(valueType) != VK.Ref) return false;
-        if (_addr.TryGetValue(valueType, out var r)) return r;
-        r = _cycleTypes.Any(c => c.CanCastTo(valueType));
-        return _addr[valueType] = r;
+        return _addr.GetOrAdd(valueType, t => _cycleTypes.Any(c => c.CanCastTo(t)));
     }
 }

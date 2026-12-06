@@ -25,4 +25,17 @@ reference System.Collections
 reference System.IO.Compression
 reference System.Memory
 reference System.Threading
+file src/libraries/Common/src/Interop/Interop.Brotli.cs
+file src/libraries/Common/src/Interop/Windows/Interop.BOOL.cs
+file src/libraries/System.IO.Compression.Brotli/src/System/IO/Compression/enc/BrotliCompressionOptions.cs
+file src/libraries/System.IO.Compression.Brotli/src/System/IO/Compression/enc/BrotliStream.Compress.cs
+file src/libraries/System.IO.Compression.Brotli/src/System/IO/Compression/dec/BrotliStream.Decompress.cs
+file src/libraries/System.IO.Compression.Brotli/src/System/IO/Compression/BrotliUtils.cs
+file src/libraries/System.IO.Compression.Brotli/src/System/IO/Compression/dec/BrotliDecoder.cs
+file src/libraries/System.IO.Compression.Brotli/src/System/IO/Compression/enc/BrotliEncoder.cs
+file src/libraries/System.IO.Compression.Brotli/src/System/IO/Compression/enc/BrotliEncoderOperation.cs
+file src/libraries/System.IO.Compression.Brotli/src/System/IO/Compression/enc/BrotliEncoderParameter.cs
+file src/libraries/System.IO.Compression.Brotli/src/System/IO/Compression/BrotliStream.cs
+file src/libraries/Common/src/Microsoft/Win32/SafeHandles/SafeBrotliHandle.cs
+file src/libraries/Common/src/Interop/Unix/Interop.Libraries.cs
 file src/libraries/Common/src/System/SR.cs

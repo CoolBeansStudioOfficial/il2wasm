@@ -103,3 +103,8 @@ void *realloc(void *p, size_t n)
     free(p);
     return q;
 }
+
+/* ---- what ends the program: there is none to end, a library's impossible case traps (the host reports it) */
+
+_Noreturn void abort(void) { __builtin_trap(); }
+_Noreturn void exit(int code) { (void)code; __builtin_trap(); }

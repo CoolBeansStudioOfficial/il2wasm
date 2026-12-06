@@ -1229,12 +1229,17 @@ public sealed partial class IlCompiler
             case MetadataType m:
             {
                 var def = (MetadataType)m.GetTypeDefinition();
-                var name = def.ContainingType != null ? TypeName(def.ContainingType) + "+" + def.GetName() : (def.GetNamespace().Length > 0 ? def.GetNamespace() + "." : "") + def.GetName();
+                // (a nested type's name has its containing types' names without arguments, the arguments last, as
+                // .NET's "X`1+In[System.Int32]": a nested type of a generic type has the containing type's parameters)
+                var name = DefinitionName(def);
                 if (m.HasInstantiation) name += "[" + string.Join(",", Enumerable.Range(0, m.Instantiation.Length).Select(i => TypeName(m.Instantiation[i]))) + "]";
                 return name;
             }
             default: return t.ToString()!;
         }
+        static string DefinitionName(MetadataType def) => def.ContainingType is MetadataType ct
+            ? DefinitionName((MetadataType)ct.GetTypeDefinition()) + "+" + def.GetName()
+            : (def.GetNamespace().Length > 0 ? def.GetNamespace() + "." : "") + def.GetName();
     }
 
     // ------------------------------------------------------------------ intrinsics
@@ -1373,6 +1378,7 @@ public sealed partial class IlCompiler
             case "Rt.ThrowSites": case "Rt.FrameMethods": e.I32(0); break;
             case "Rt.ArrayGrow": e.Op(WOp.Drop); e.Op(WOp.Drop); e.Op(WOp.Drop); e.Op(WOp.Drop); e.I32(0); break;
             case "Rt.ReleaseThreadStatics": case "Rt.RefLock": case "Rt.RefUnlock": break;
+            case "Rt.FinSwap": e.Call(FinSwapFn); break; // (FinalizerThread: Finalizers.cs)
             case "Rt.WeakDying": case "Rt.FirstChance": case "Rt.MemStatsRecord": e.Op(WOp.Drop); if (n.HasValue) e.I32(0); break;
             case var sw when IsSwitch(sw, out int value): e.I32(value); break;
             case "Rt.SccOf": case "Rt.GroupLocalType": e.Op(WOp.Drop); e.I32(0); break; // (no type is cycle-capable yet: no groups)
@@ -1881,6 +1887,7 @@ public sealed partial class IlCompiler
         EmitDelegateMethods();
         EmitCreateInstance(Final);
         EmitAssemblyTables(Final);
+        EmitFinSwapLate(); // (the finalizer thread's statics, once every block of thread statics is known: Finalizers.cs)
     }
 
     string?[] _typeNamesByFinal = [];
@@ -2235,6 +2242,30 @@ public sealed partial class IlCompiler
             e.End(); e.End();
         });
 
+        /// <summary>(addr, count) for references: each element read, its slot set to null, then the reference released.
+        /// Array.Clear's order as a program can see it: a release may run a finalizer (or a destruction) that reads or
+        /// stores the slot (List.Clear's finalizer that adds its object to the list being cleared), which must find it
+        /// null already, as under .NET, where the finalizer runs only after the clear.</summary>
+        public WasmFunction ClearRange(TypeDesc t) => Cached("rt.clear_range " + t, FT([I, I], []), e =>
+        {
+            int i = e.AddLocal(I), a = e.AddLocal(I), v = e.AddLocal(I);
+            bool plain = PlainElements(t);
+            var brk = e.Block(); var loop = e.Loop();
+            e.Get(i); e.Get(1); e.Op(WOp.I32GeU); e.BrIf(brk);
+            e.Get(0); e.Get(i); e.I32(4); e.Op(WOp.I32Mul); e.Op(WOp.I32Add); e.Set(a);
+            // (threads: the slot exchanged for null under its place's lock, as a store does: a plain read and store raced with
+            // a load under the lock, which counted the reference this clear had already let go)
+            if (ThreadBuild && SharedElements(t) && Environment.GetEnvironmentVariable("IL2WASM_NO_LOCKED_REFS") != "1") { e.Get(a); e.I32(0); e.Call(c.StoreRefFn); e.Set(v); }
+            else
+            {
+                e.Get(a); e.Load(WOp.I32Load); e.Set(v);
+                e.Get(a); e.I32(0); e.Store(WOp.I32Store);
+            }
+            e.Get(v); e.Call(plain ? c.ReleasePlain : Release);
+            e.Get(i); e.I32(1); e.Op(WOp.I32Add); e.Set(i); e.Br(loop);
+            e.End(); e.End();
+        });
+
         /// <summary>One thread: (location, value) -> old, location += value; (location, expected, replacement) -> old,
         /// replaced when it was the expected.</summary>
         public WasmFunction PlainRmw(bool cmpxchg) => cmpxchg
@@ -2273,6 +2304,8 @@ public sealed partial class IlCompiler
         /// (thread escape, by the field's or the elements' key): the count of such a reference is the plain one in the threaded build.
         /// IL2WASM_NO_PLAIN_STRUCT_COUNTS=1: always the atomic one.</summary>
         bool PlainField(FieldDesc f) => ThreadBuild && !s_noPlainStructCounts && c.Solution is { } sol && !sol.ThreadEscape.MayShareField(f, f.FieldType);
+        /// <summary>Elements of type e may be read or stored by another thread (the threaded build).</summary>
+        public bool SharedElements(TypeDesc e) => ThreadBuild && (c.Solution is not { } sol || sol.ThreadEscape.MayShareElements(e, false, e));
         bool PlainElements(TypeDesc e) => ThreadBuild && !s_noPlainStructCounts && c.Solution is { } sol && !sol.ThreadEscape.MayShareElements(e, false, e);
         WasmFunction StructCounts(TypeDesc t, bool retain) => Cached((retain ? "rt.retain_struct " : "rt.release_struct ") + t, FT([I], []), e =>
         {

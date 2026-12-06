@@ -432,9 +432,23 @@ public static class Inline
 
     /// <summary>A body the splice can copy: no regions but its root, no localloc, and no variables but struct
     /// arguments it only reads.</summary>
+    /// <summary>A body that calls Assembly.GetExecutingAssembly(): lowering answers it with the assembly of the method
+    /// it is lowered in (Lower/Runtime2.cs), so the body is not spliced into another method, perhaps of another assembly.</summary>
+    internal static bool CallsExecutingAssembly(Body b)
+    {
+        foreach (var x in b.Blocks)
+            foreach (var n in x.Code)
+                if (n.Op == Opc.Call && n.X is MethodDesc m && IsExecutingAssembly(m)) return true;
+        return false;
+    }
+
+    internal static bool IsExecutingAssembly(MethodDesc m) => m.GetName() == "GetExecutingAssembly" && m.Signature.Length == 0 && m.OwningType is MetadataType t
+        && t.GetName() == "Assembly" && t.GetNamespace() == "System.Reflection" && t.Module == t.Context.SystemModule;
+
     static bool Shaped(Body b)
     {
         if (b.Regions.Count > 1 || b.UsesLocAlloc || b.FiltersOnePass) return false;
+        if (CallsExecutingAssembly(b)) return false;
         if (b.Vars.Count == 0) return true;
         if (s_noStructs) return false;
         for (int i = 0; i < b.Vars.Count; i++)

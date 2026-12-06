@@ -1,4 +1,5 @@
 #nullable enable
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Il2Wasm.Wasm;
@@ -21,11 +22,17 @@ namespace Il2Wasm.IL.Lower;
 // finalizer's part is there. In IL a C# destructor already calls its base class's (try { body } finally
 // { base.Finalize(); }), so the most derived override is the one call (the operation-tree front end called the chain
 // itself: Roslyn's operations leave the base call out).
+// A finalizer runs as .NET's finalizer thread (SPEC 4.4, docs/MEMORY-IR.md 6.9): FinalizerThread.Enter before it and
+// Leave after it (Boundary/FinalizerThread.cs) switch the thread statics, and so the current thread, its execution
+// context and the owner Monitor records, to the finalizer thread's; an exception that escapes it is reported to the
+// host and ends the instance (FinalizerThread.Escaped), as it ends the process under .NET. Only a destroy that runs a
+// finalizer pays for it.
 public sealed partial class IlCompiler
 {
     readonly HashSet<TypeDesc> _finRequested = [];
     bool _marks;
     MethodDesc? _onDestroy, _onFinalize;
+    WasmFunction? _finEnter, _finLeave, _finEscaped;
 
     /// <summary>The finalizer an object of the type runs (the most derived override of Object.Finalize), or null.</summary>
     internal static MethodDesc? FinalizerOf(TypeDesc x) =>
@@ -40,6 +47,13 @@ public sealed partial class IlCompiler
         {
             if (!_finRequested.Add(x)) continue;
             if (FinalizerOf(x) is { } fin && !_functions.ContainsKey(fin)) { FunctionFor(fin); any = true; }
+            if (_finEnter == null && FinalizerOf(x) != null && TryCoreMethod("Il2Wasm.Runtime", "FinalizerThread", "Enter") is { } enter)
+            {
+                _finEnter = FunctionFor(enter);
+                _finLeave = FunctionFor(CoreMethod("Il2Wasm.Runtime", "FinalizerThread", "Leave"));
+                _finEscaped = FunctionFor(CoreMethod("Il2Wasm.Runtime", "FinalizerThread", "Escaped"));
+                any = true;
+            }
         }
         if (!_marks && TryCoreMethod("Il2Wasm.Runtime", "ObjectMarks", "SetAt") is { } set && _functions.ContainsKey(set))
         {
@@ -68,6 +82,100 @@ public sealed partial class IlCompiler
         e.Get(0); e.Call(FunctionFor(_onDestroy!)); e.Op(WOp.Drop);
         if (_marksCount != null && !s_noInlineMarksCheck) e.End();
     }
+    /// <summary>The finalizer of the object in local 0, run as the finalizer thread: FinalizerThread.Enter, the call in a
+    /// try_table whose catch reports the exception and ends the instance (FinalizerThread.Escaped), FinalizerThread.Leave.</summary>
+    void EmitFinalizerCall(Emitter e, MethodDesc fin)
+    {
+        if (_finEnter == null) { e.Get(0); e.Call(FunctionFor(fin)); return; }
+        e.Call(_finEnter);
+        var done = e.Block();
+        var caught = e.Block(ValType.I32);
+        e.TryTable(null, (0, ExceptionTag, caught));
+        e.Get(0); e.Call(FunctionFor(fin));
+        e.End();
+        e.Br(done);
+        e.End();
+        e.Call(_finEscaped!); e.Op(WOp.Unreachable);
+        e.End();
+        e.Call(_finLeave!);
+    }
+
+    WasmFunction? _finSwap;
+    /// <summary>Rt.FinSwap (FinalizerThread.Enter and Leave): its body is written once every block of thread statics is known (EmitFinSwapLate).</summary>
+    internal WasmFunction FinSwapFn => _finSwap ??= Module.AddFunction("rt.fin_swap", new FuncType([], []));
+
+    /// <summary>GenerateLate's end: rt.fin_swap exchanges each block of thread statics of a type outside Il2Wasm.Runtime (the
+    /// runtime's own stay the real thread's: the code the finalizer interrupted is still under way there) with its place
+    /// in the finalizer thread's block, a static of its own (so what the finalizer thread's statics hold is reachable
+    /// from the statics, as a thread's are). In the threaded build the blocks are the current thread's (at __tls_base);
+    /// without threads a thread static is a static of its own block. A thread static of shared canonical code
+    /// (DynTypes' thread blocks) is not exchanged.</summary>
+    void EmitFinSwapLate()
+    {
+        if (_finSwap == null) return;
+        static bool RuntimeOwned(TypeDesc t)
+        {
+            for (var x = t as MetadataType; x != null; x = x.ContainingType)
+                if (x.ContainingType == null) return x.GetNamespace() == "Il2Wasm.Runtime";
+            return false;
+        }
+        var blocks = new List<(Func<Emitter, int> cur, int size)>();
+        if (ThreadBuild)
+        {
+            foreach (var ((owner, kind), i) in _tlsBlockAt.OrderBy(kv => kv.Value))
+            {
+                if (kind is not (2 or 3) || RuntimeOwned(owner) || _tlsBlocks[i].size <= 0) continue;
+                int j = i;
+                blocks.Add((em => { em.GGet(TlsBaseGlobal); em.I32Addr(new LateAddr(() => TlsOffsets()[j])); em.Op(WOp.I32Add); return 0; }, _tlsBlocks[i].size));
+            }
+        }
+        else
+        {
+            foreach (var ((owner, kind), i) in _staticBlockAt.OrderBy(kv => kv.Value))
+            {
+                if (kind is not (2 or 3) || RuntimeOwned(owner) || _staticBlocks[i].size <= 0) continue;
+                int j = i;
+                blocks.Add((em => { em.I32Addr(new LateAddr(() => _blockOffsets[j])); return 0; }, _staticBlocks[i].size));
+            }
+        }
+        int total = 0;
+        var at = new int[blocks.Count];
+        for (int k = 0; k < blocks.Count; k++) { at[k] = total; total += (blocks[k].size + 7) & ~7; }
+        var save = NamedStatic("rt.fin.statics", Math.Max(8, total), 8);
+        // rt.swap_bytes(a, b, n): n bytes at a and at b exchanged (words, then the bytes left)
+        var swap = Module.AddFunction("rt.swap_bytes", new FuncType([ValType.I32, ValType.I32, ValType.I32], []));
+        {
+            var w = new Emitter(swap);
+            int t = w.AddLocal(ValType.I32);
+            var exit = w.Block(); var top = w.Loop();
+            w.Get(2); w.I32(4); w.Op(WOp.I32LtU); w.BrIf(exit);
+            w.Get(0); w.Load(WOp.I32Load); w.Set(t);
+            w.Get(0); w.Get(1); w.Load(WOp.I32Load); w.Store(WOp.I32Store);
+            w.Get(1); w.Get(t); w.Store(WOp.I32Store);
+            w.Get(0); w.I32(4); w.Op(WOp.I32Add); w.Set(0);
+            w.Get(1); w.I32(4); w.Op(WOp.I32Add); w.Set(1);
+            w.Get(2); w.I32(4); w.Op(WOp.I32Sub); w.Set(2);
+            w.Br(top); w.End(); w.End();
+            var exit2 = w.Block(); var top2 = w.Loop();
+            w.Get(2); w.Op(WOp.I32Eqz); w.BrIf(exit2);
+            w.Get(0); w.Load(WOp.I32Load8U); w.Set(t);
+            w.Get(0); w.Get(1); w.Load(WOp.I32Load8U); w.Store(WOp.I32Store8);
+            w.Get(1); w.Get(t); w.Store(WOp.I32Store8);
+            w.Get(0); w.I32(1); w.Op(WOp.I32Add); w.Set(0);
+            w.Get(1); w.I32(1); w.Op(WOp.I32Add); w.Set(1);
+            w.Get(2); w.I32(1); w.Op(WOp.I32Sub); w.Set(2);
+            w.Br(top2); w.End(); w.End();
+        }
+        var e = new Emitter(_finSwap);
+        for (int k = 0; k < blocks.Count; k++)
+        {
+            blocks[k].cur(e);
+            e.I32Addr(save, at[k]);
+            e.I32(blocks[k].size);
+            e.Call(swap);
+        }
+    }
+
     static readonly bool s_noInlineMarksCheck = System.Environment.GetEnvironmentVariable("IL2WASM_NO_INLINE_MARKS_CHECK") == "1";
 
     /// <summary>In a destroy function (the object in local 0): the finalizer and the weak handles, before the object's
@@ -88,7 +196,7 @@ public sealed partial class IlCompiler
         e.Get(0); e.Get(0); e.Load(WOp.I32Load, 8); e.I32(finalizedBit); e.Op(WOp.I32Or); e.Store(WOp.I32Store, 8);
         // (the finalizer runs with a temporary count: its own uses of the object count on it as on any)
         e.Get(0); e.I32(1); e.Store(WOp.I32Store);
-        e.Get(0); e.Call(FunctionFor(fin));
+        EmitFinalizerCall(e, fin);
         // (brought back: it lives on, and the temporary count goes like any other)
         // (threads: the temporary count taken back in one step, as another thread the finalizer handed the object to
         // may count it meanwhile: Threads.cs)

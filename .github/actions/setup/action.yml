@@ -15,6 +15,12 @@ runs:
     - uses: actions/setup-node@v4
       with:
         node-version: 24
+    # (Emscripten's clang builds the framework's native side modules: libSystem.IO.Compression.Native.wasm, libbrotli,
+    # tools/BuildCoreLib/Native.cs; pinned to the desk's version so the side module's bytes are the same; sets EMSDK)
+    - uses: mymindstorm/setup-emsdk@v14
+      with:
+        version: 3.1.56
+        actions-cache-folder: emsdk-cache
     - uses: actions/cache@v4
       with:
         path: ~\AppData\Local\il2wasm

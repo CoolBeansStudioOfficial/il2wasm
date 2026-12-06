@@ -12,6 +12,7 @@ export const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const emsdk = process.env.EMSDK ?? 'C:/tools/emsdk';
 const bin = join(emsdk, 'upstream', 'bin');
 const exe = (n) => join(bin, process.platform === 'win32' ? n + '.exe' : n);
+export const hasClang = () => existsSync(exe('clang'));
 export const libc = join(root, 'native', 'libc');
 
 /** Compiles `sources` and il2wasm's libc into one side module at `out`; exports every non-hidden symbol
@@ -22,7 +23,7 @@ export function sideModule({ out, sources, includes = [], defines = [], flags = 
   const args = ['--target=wasm32', '-O2', '-fPIC', '-ffreestanding', '-nostdlib', '-matomics', '-mbulk-memory', '-fvisibility=hidden',
     '-isystem', join(libc, 'include'), ...includes.flatMap((i) => ['-I', i]), ...defines.map((d) => '-D' + d), ...flags,
     '-Wl,-shared', '-Wl,--shared-memory', '-Wl,--no-entry', '-Wl,--export-dynamic',
-    '-o', out, ...sources, join(libc, 'libc.c')];
+    '-o', out, ...sources, join(libc, 'libc.c'), join(libc, 'libm.c')];
   const r = spawnSync(exe('clang'), args, { encoding: 'utf8', maxBuffer: 1 << 28 });
   if (r.status !== 0) throw new Error(`clang failed (${r.status})\n${r.stdout}\n${r.stderr}`);
   if (r.stderr) process.stderr.write(r.stderr);

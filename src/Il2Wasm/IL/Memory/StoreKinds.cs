@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using Il2Wasm.IL.Ir;
@@ -184,7 +185,7 @@ sealed class SimpleGroups : IGroupFacts
     readonly Dictionary<TypeDesc, int> _scc = new();
     readonly HashSet<FieldDesc> _insideFields = new();
     readonly List<TypeDesc> _cycleTypes = [];
-    readonly Dictionary<TypeDesc, bool> _addrLinks = new();
+    readonly ConcurrentDictionary<TypeDesc, bool> _addrLinks = new();   // (read on several lowering threads: a pure function of its key)
     readonly HashSet<TypeDesc> _visitsDependents = new();
     static readonly bool s_noDependentEdges = Environment.GetEnvironmentVariable("IL2WASM_NO_DEPENDENT_EDGES") == "1";
     public bool VisitsDependents(TypeDesc t) => _visitsDependents.Contains(t);
@@ -231,12 +232,9 @@ sealed class SimpleGroups : IGroupFacts
     public bool AddressStoreMayLink(TypeDesc valueType)
     {
         if (!Any) return false;
-        if (_addrLinks.TryGetValue(valueType, out var r)) return r;
         // (a value that can be of a cycle-capable type: the slot it lands in may be an Inside one; the run time asks
         // the slot's object, Rt.SlotOwner)
-        r = Kinds.Of(valueType) == VK.Ref && _cycleTypes.Any(c => c.CanCastTo(valueType));
-        _addrLinks[valueType] = r;
-        return r;
+        return _addrLinks.GetOrAdd(valueType, t => Kinds.Of(t) == VK.Ref && _cycleTypes.Any(c => c.CanCastTo(t)));
     }
 
     public static IGroupFacts Build(ProgramSolution? sol, IReadOnlyList<TypeDesc> constructed)

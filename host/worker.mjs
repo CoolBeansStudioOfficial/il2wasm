@@ -5,7 +5,7 @@ import { writeSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { linkNatives, bindNatives, loadHostImports } from './natives.mjs';
 import { pathToFileURL } from 'node:url';
-import { il2wasmImports, threadImports } from './engine.mjs';
+import { il2wasmImports, threadImports, writeAll } from './engine.mjs';
 
 const { module, memory } = workerData;
 globalThis.__il2wasmFs = workerData.fs; // (the process's file system state: fs.mjs)
@@ -13,7 +13,7 @@ globalThis.__il2wasmIo = workerData.io; // (and its I/O worker's: http.mjs)
 globalThis.__il2wasmArgs = workerData.argv; // (and its command line)
 globalThis.__il2wasmRing = workerData.ring; // (and the thread starter's requests: engine.mjs)
 const out = {
-  write: (s) => writeSync(1, s),
+  write: (s) => writeAll(1, s),
   error: (type, message, stack) => parentPort.postMessage({ unhandled: `Unhandled exception. ${type}: ${message}${stack ? '\n' + stack : ''}\n` }),
 };
 const imports = { env: { memory }, il2wasm: { ...il2wasmImports(module, () => memory, out), ...threadImports(module, memory, out) } };

@@ -570,6 +570,12 @@ sealed class FlowBuilder
             Facts.Sinks.Add(new FlowSink(QKind.Array, null, 0, Eval(n.A[0]), Site(n, c), Lib));
             return true;
         }
+        // (Type.GetEnumValues makes the same array, of the enum type it is called on)
+        if (ons == "System" && on == "Type" && name == "GetEnumValues" && !c.Signature.IsStatic && c.Signature.Length == 0 && n.A.Length == 1)
+        {
+            Facts.Sinks.Add(new FlowSink(QKind.Array, null, 0, Eval(n.A[0]), Site(n, c), Lib));
+            return true;
+        }
         if (ons == "System.Reflection" && on == "TypeInfo" && s_infoQueries.TryGetValue(name, out var iq) && n.A.Length > 0)
         {
             string? nm = iq.Named && n.A.Length > 1 ? StringArg(n, 1) : null;
@@ -618,6 +624,8 @@ public sealed class FlowSolver
     public Func<MethodDesc, TypeDesc[], MethodDesc?> MakeMethod = (_, _) => null;
 
     public void Add(FlowFacts f) { _edges.AddRange(f.Edges); _sinks.AddRange(f.Sinks); _makes.AddRange(f.Makes); }
+    /// <summary>Code that can run makes the array of an enum type by reflection (Enum.GetValues, Type.GetEnumValues).</summary>
+    public bool HasEnumArraySinks => _sinks.Any(s => s.Kind == QKind.Array);
 
     sealed class Value { public readonly HashSet<TypeDesc> Types = []; public readonly HashSet<TypeDesc> Instances = []; public readonly HashSet<TypeDesc> Expanded = []; public readonly HashSet<TypeDesc> Fallback = []; public bool Unknown; }
 

@@ -5,6 +5,7 @@ obj/
 tests/out/
 .claude/
 artifacts/
+emsdk-cache/
 
 .cgbin/
 /exp/

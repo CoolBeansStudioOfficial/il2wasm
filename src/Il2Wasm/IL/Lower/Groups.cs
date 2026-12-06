@@ -571,7 +571,7 @@ public sealed partial class IlCompiler
         e.If();
         e.Get(0); e.Get(0); e.Load(WOp.I32Load, 8); e.I32(finalizedBit); e.Op(WOp.I32Or); e.Store(WOp.I32Store, 8);
         e.Get(0); e.Get(0); e.Load(WOp.I32Load); e.I32(raise); e.Op(WOp.I32Add); e.Store(WOp.I32Store);
-        e.Get(0); e.Call(FunctionFor(fin));
+        EmitFinalizerCall(e, fin);
         e.Get(0); e.Get(0); e.Load(WOp.I32Load); e.I32(raise); e.Op(WOp.I32Sub); e.Store(WOp.I32Store);
         e.End();
         e.End();

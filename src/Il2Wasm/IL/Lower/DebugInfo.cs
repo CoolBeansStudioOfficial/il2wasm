@@ -94,6 +94,21 @@ public sealed partial class IlCompiler
         return i < 0 ? -1 : t.pos[i];
     }
 
+    /// <summary>The position of an operation at an IL offset of an inline frame's method (Node.Inl), or of the body's: a
+    /// hidden frame's code is its caller's (InlineScopeOf), so its operations take the position of the call that was
+    /// inlined, in the method around it, as .NET's trace shows the caller's line there (InlineScopeOf has filled
+    /// _frameHolders for the frame and its parents).</summary>
+    internal int NodePosition(Il2Wasm.IL.Ir.InlineFrame? f, MethodDesc bodyMethod, int ilOffset)
+    {
+        while (f != null && _frameHolders.TryGetValue(f.Method, out var holder) && holder == null)
+        {
+            ilOffset = f.CallILOffset;
+            f = f.Parent;
+            if (ilOffset < 0) return -1;
+        }
+        return PositionOf(f?.Method ?? bodyMethod, ilOffset);
+    }
+
     readonly Dictionary<(Il2Wasm.IL.Ir.InlineFrame, MethodDesc), int> _inlineScopes = new();
     readonly Dictionary<MethodDesc, WasmFunction?> _frameHolders = new();
 
@@ -148,7 +163,7 @@ public sealed partial class IlCompiler
         if (def.Instantiation.Length > 0) sb.Append('[').Append(string.Join(",", Enumerable.Range(0, def.Instantiation.Length).Select(i => ((GenericParameterDesc)def.Instantiation[i]).Name))).Append(']');
         sb.Append('(');
         var sig = def.Signature;
-        var names = new string[sig.Length];
+        var names = new string?[sig.Length];
         var md = def.MetadataReader;
         foreach (var ph in md.GetMethodDefinition(def.Handle).GetParameters())
         {
@@ -159,7 +174,8 @@ public sealed partial class IlCompiler
         {
             if (i > 0) sb.Append(", ");
             sb.Append(ShortTypeName(sig[i], def));
-            sb.Append(" ").Append(names[i] ?? "");
+            // (a parameter with no Param row has no name, and .NET writes no space for it: StackTrace.ToString, ParameterInfo.Name null)
+            if (names[i] != null) sb.Append(" ").Append(names[i]);
         }
         sb.Append(')');
         return sb.ToString();

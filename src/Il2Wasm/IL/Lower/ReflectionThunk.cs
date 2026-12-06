@@ -204,8 +204,27 @@ sealed class ReflectionThunk : ILStubMethod
     {
         var sig = m.Signature;
         var owner = m.OwningType;
-        var back = new List<(int Index, Internal.IL.Stubs.ILLocalVariable Local)>();
         if (!sig.IsStatic) Target(e, c, owner);
+        var back = LoadArgs(e, c, sig);
+        // (a static method of a template runs for the instance its caller names: the thunk's target is that instance's Type)
+        if (sig.IsStatic && !m.HasInstantiation && Il2Wasm.IL.Types.IlContext.IsCanonTemplate(owner) && owner.Context.SystemModule.GetType("Il2Wasm.Runtime"u8, "DynTypes"u8, throwIfNotFound: false) is { } dyn)
+        {
+            c.EmitLdArg(0);
+            c.Emit(ILOpcode.call, e.NewToken(dyn.GetMethods().First(x => x.GetName() == "SetContext")));
+        }
+        c.Emit(!sig.IsStatic && !owner.IsValueType ? ILOpcode.callvirt : ILOpcode.call, e.NewToken(m));
+        var rt = sig.ReturnType;
+        if (rt.IsVoid) c.Emit(ILOpcode.ldnull);
+        else if (rt.IsValueType) c.Emit(ILOpcode.box, e.NewToken(rt));
+        StoreBack(c, back);
+        c.Emit(ILOpcode.ret);
+    }
+
+    /// <summary>The arguments unboxed from the array (a by-ref value's box is passed by address and written in place; a
+    /// by-ref reference through a local, which StoreBack stores into the array after the call).</summary>
+    static List<(int Index, Internal.IL.Stubs.ILLocalVariable Local)> LoadArgs(ILEmitter e, ILCodeStream c, MethodSignature sig)
+    {
+        var back = new List<(int Index, Internal.IL.Stubs.ILLocalVariable Local)>();
         for (int i = 0; i < sig.Length; i++)
         {
             if (sig[i] is not ByRefType br) { LoadArg(e, c, i, sig[i]); continue; }
@@ -217,18 +236,12 @@ sealed class ReflectionThunk : ILStubMethod
             c.EmitLdLoca(local);
             back.Add((i, local));
         }
-        // (a static method of a template runs for the instance its caller names: the thunk's target is that instance's Type)
-        if (sig.IsStatic && !m.HasInstantiation && Il2Wasm.IL.Types.IlContext.IsCanonTemplate(owner) && owner.Context.SystemModule.GetType("Il2Wasm.Runtime"u8, "DynTypes"u8, throwIfNotFound: false) is { } dyn)
-        {
-            c.EmitLdArg(0);
-            c.Emit(ILOpcode.call, e.NewToken(dyn.GetMethods().First(x => x.GetName() == "SetContext")));
-        }
-        c.Emit(!sig.IsStatic && !owner.IsValueType ? ILOpcode.callvirt : ILOpcode.call, e.NewToken(m));
-        var rt = sig.ReturnType;
-        if (rt.IsVoid) c.Emit(ILOpcode.ldnull);
-        else if (rt.IsValueType) c.Emit(ILOpcode.box, e.NewToken(rt));
+        return back;
+    }
+
+    static void StoreBack(ILCodeStream c, List<(int Index, Internal.IL.Stubs.ILLocalVariable Local)> back)
+    {
         foreach (var (i, local) in back) { c.EmitLdArg(1); c.EmitLdc(i); c.EmitLdLoc(local); c.Emit(ILOpcode.stelem_ref); }
-        c.Emit(ILOpcode.ret);
     }
 
     static void Ctor_(ILEmitter e, ILCodeStream c, MethodDesc ctor)
@@ -242,15 +255,17 @@ sealed class ReflectionThunk : ILStubMethod
             c.EmitLdArg(0);
             c.Emit(ILOpcode.brfalse, fresh);
             Target(e, c, t);
-            for (int i = 0; i < sig.Length; i++) LoadArg(e, c, i, sig[i]);
+            var onTarget = LoadArgs(e, c, sig);
             c.Emit(ILOpcode.call, e.NewToken(ctor));
+            StoreBack(c, onTarget);
             c.EmitLdArg(0);
             c.Emit(ILOpcode.ret);
             c.EmitLabel(fresh);
         }
-        for (int i = 0; i < sig.Length; i++) LoadArg(e, c, i, sig[i]);
+        var back = LoadArgs(e, c, sig);
         c.Emit(ILOpcode.newobj, e.NewToken(ctor));
         if (t.IsValueType) c.Emit(ILOpcode.box, e.NewToken(t));
+        StoreBack(c, back);
         c.Emit(ILOpcode.ret);
     }
 }

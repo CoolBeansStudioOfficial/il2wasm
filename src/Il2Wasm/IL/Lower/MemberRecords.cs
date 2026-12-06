@@ -43,7 +43,7 @@ public sealed partial class IlCompiler
 
     /// <summary>A method's parameters as a record lists them: the names, the types' words (by-ref, out and in bits: Meta.ByRef,
     /// ParamOut, ParamIn), the default values.</summary>
-    sealed record ParamInfo(string[] Names, TypeDesc[] Types, int[] Bits, (int Kind, long Value, string? Text)[] Defaults)
+    sealed record ParamInfo(string?[] Names, TypeDesc[] Types, int[] Bits, (int Kind, long Value, string? Text)[] Defaults)
     {
         /// <summary>The attributes of each parameter an attribute query can ask for (null: none has any).</summary>
         public List<(TypeDesc Type, WasmFunction Factory)>[]? Attrs;
@@ -149,6 +149,21 @@ public sealed partial class IlCompiler
         return qs;
     }
 
+    /// <summary>The queries that make the array type of an enum (Enum.GetValues, Type.GetEnumValues): not members; an unknown
+    /// Type is any enum the program names. True when an array type was made.</summary>
+    bool EnumArrays(List<MemberQuery> queries, IEnumerable<TypeDesc> anyTarget)
+    {
+        bool made = false;
+        foreach (var aq in queries.Where(q => q.Kind == QKind.Array).ToList())
+            foreach (var et in aq.Target != null ? [aq.Target] : anyTarget.Where(x => x.IsEnum).ToList())
+            {
+                if (!et.IsEnum || et.ContainsSignatureVariables(treatGenericParameterLikeSignatureVariable: true)) continue;
+                var at = et.MakeArrayType();
+                if (!_constructed.Contains(at)) { Constructed(at); Reflectable(at); made = true; }
+            }
+        return made;
+    }
+
     static IEnumerable<MethodDesc> GenericMethodsOf(TypeDesc t, string? name, int scope)
     {
         if (t.ContainsSignatureVariables(treatGenericParameterLikeSignatureVariable: true)) yield break;
@@ -189,7 +204,10 @@ public sealed partial class IlCompiler
         bool made = false;
         foreach (var nt in Facts.NamedTypes.Concat(_carriedNamed ?? [])) if (!_typeOfs.Contains(nt)) { Reflectable(nt); NoteTypeOf(nt); made = true; }
         bool hasMeta = _typeTables.ContainsKey("meta");
-        if (s_noMemberRecords || ProgramFacts.Off || !hasMeta && _instances == null) return made;
+        if (s_noMemberRecords || ProgramFacts.Off) return made;
+        // (Enum.GetValues's array of the enum type is no member record: made with or without the records' metadata)
+        if (!hasMeta && _instances == null)
+            return Facts.Flow.HasEnumArraySinks ? EnumArrays(ResolveMemberQueries(), _constructedOrder.Concat(Facts.TypeObjects)) | made : made;
         var queries = ResolveMemberQueries();
         // (MakeGenericType and MakeGenericMethod over what the flow follows: the instances exist and can be found by their Type objects)
         _extraMethods.Clear();
@@ -198,7 +216,7 @@ public sealed partial class IlCompiler
             if (!_typeOfs.Contains(gt)) { Reflectable(gt); NoteTypeOf(gt); made = true; }
         _madeTypes = Facts.Flow.MadeTypes.Concat(_carriedMadeTypes ?? []).Concat(open).Distinct().ToList();
         _madeMethods = Facts.Flow.MadeMethods.Concat(_carriedMadeMethods ?? []).Concat(OpenGenericMethodInstances()).Concat(QueryableCounterparts()).Distinct().ToList();
-        if (!hasMeta) return made;
+        if (!hasMeta) return EnumArrays(queries, _constructedOrder.Concat(Facts.TypeObjects).Concat(open)) | made;
         foreach (var mm in _madeMethods)
         {
             if (mm.OwningType.ContainsSignatureVariables(treatGenericParameterLikeSignatureVariable: true)) continue;
@@ -240,16 +258,7 @@ public sealed partial class IlCompiler
             foreach (var gi in anyTarget.ToList())
                 if (gi is MetadataType { HasInstantiation: true, IsGenericDefinition: false } gm && IsFrameworkModule(gm) && gm.GetTypeDefinition() is MetadataType gd && defsAdded.Add(gd))
                 { anyTarget.Add(gd); if (!candidates.Contains(gd)) candidates.Add(gd); if (!_typeOfs.Contains(gd)) { Reflectable(gd); NoteTypeOf(gd); made = true; } }
-        // (queries that make the array type of an enum, Enum.GetValues: not members; an unknown Type is any enum the program names)
-        foreach (var aq in queries.Where(q => q.Kind == QKind.Array).ToList())
-        {
-            foreach (var et in aq.Target != null ? [aq.Target] : anyTarget.Where(x => x.IsEnum).ToList())
-            {
-                if (!et.IsEnum || et.ContainsSignatureVariables(treatGenericParameterLikeSignatureVariable: true)) continue;
-                var at = et.MakeArrayType();
-                if (!_constructed.Contains(at)) { Constructed(at); Reflectable(at); made = true; }
-            }
-        }
+        made |= EnumArrays(queries, anyTarget);
         queries = queries.Where(q => q.Kind != QKind.Array).ToList();
         any = made;
         foreach (var t in candidates)
@@ -670,7 +679,7 @@ public sealed partial class IlCompiler
         var pi = ParamInfoOf(c);
         foreach (var p in pi.Types) Reflectable(p);
         WasmFunction? thunk = null;
-        if (NotCanon(c.OwningType) && !c.OwningType.IsGenericDefinition && Enumerable.Range(0, c.Signature.Length).All(i => Plain(c.Signature[i]) && !c.Signature[i].ContainsSignatureVariables(treatGenericParameterLikeSignatureVariable: true))
+        if (NotCanon(c.OwningType) && !c.OwningType.IsGenericDefinition && Enumerable.Range(0, c.Signature.Length).All(i => Plain(c.Signature[i] is ByRefType br ? br.ParameterType : c.Signature[i]) && !c.Signature[i].ContainsSignatureVariables(treatGenericParameterLikeSignatureVariable: true))
             && c.OwningType is MetadataType { IsAbstract: false, IsByRefLike: false } && !c.OwningType.IsDelegate)
         {
             if (!_ctorThunks.TryGetValue(c, out thunk) && InvokerReached("RuntimeConstructorInfo", "InternalInvoke"))
@@ -702,11 +711,11 @@ public sealed partial class IlCompiler
     static ParamInfo ParamInfoOf(MethodDesc m)
     {
         int n = m.Signature.Length;
-        var names = new string[n];
+        // (a parameter with no Param row has no name: ParameterInfo.Name is null, as in .NET; a row with no name string is "")
+        var names = new string?[n];
         var bits = new int[n];
         var defaults = new (int, long, string?)[n];
         var types = new TypeDesc[n];
-        Array.Fill(names, "");
         for (int i = 0; i < n; i++)
         {
             var p = OpenOf(m, RecordedSignature(m)[i]);
@@ -721,7 +730,7 @@ public sealed partial class IlCompiler
                 var p = md.GetParameter(ph);
                 if (p.SequenceNumber < 1 || p.SequenceNumber > n) continue;
                 int i = p.SequenceNumber - 1;
-                if (!p.Name.IsNil) names[i] = md.GetString(p.Name);
+                names[i] = p.Name.IsNil ? "" : md.GetString(p.Name);
                 if ((p.Attributes & System.Reflection.ParameterAttributes.Out) != 0 && (bits[i] & MetaByRef) != 0) bits[i] |= MetaParamOut;
                 if ((p.Attributes & System.Reflection.ParameterAttributes.In) != 0 && (bits[i] & MetaByRef) != 0) bits[i] |= MetaParamIn;
                 if ((p.Attributes & System.Reflection.ParameterAttributes.HasDefault) != 0 && !p.GetDefaultValue().IsNil)
@@ -868,7 +877,7 @@ public sealed partial class IlCompiler
         if (n == 0) return;
         relocs.Add((at + typesWord * 4, DataBlob([.. Enumerable.Range(0, n).Select(i => final(pi.Types[i]) | pi.Bits[i]).SelectMany(BitConverter.GetBytes)], 4)));
         relocs.Add((at + namesWord * 4, DataBlob([.. Enumerable.Range(0, n).SelectMany(_ => BitConverter.GetBytes(0))], 4,
-            Enumerable.Range(0, n).Select(i => (i * 4, (IAddress)StringLiteral(pi.Names[i]))).ToList())));
+            Enumerable.Range(0, n).Where(i => pi.Names[i] != null).Select(i => (i * 4, (IAddress)StringLiteral(pi.Names[i]!))).ToList())));
     }
 
     IAddress? DefaultsBlob(ParamInfo pi)

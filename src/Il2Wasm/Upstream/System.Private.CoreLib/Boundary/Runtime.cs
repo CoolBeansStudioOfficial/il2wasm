@@ -1859,6 +1859,7 @@ namespace Il2Wasm.Runtime
             int words = (((top - lo) >> 2) >> 5) + 2;
             s_rbm = Alloc(words * 4); Mem.Fill(s_rbm, 0, words * 4);
             s_rcap = 1 << 18; s_rstack = Alloc(s_rcap * 4); s_rtop = 0; s_rReach = 0; s_rUnreach = 0; s_rShown = 0;
+            bool parked = MsParkWorkers();
             int end = StaticsEnd();
             for (int a = 16; a + 4 <= end; a += 4) MsMark(Mem.LoadI32(a));
             // the threads still running: their thread statics' blocks and their stacks (the frames of a worker blocked in a wait)
@@ -1888,7 +1889,45 @@ namespace Il2Wasm.Runtime
             MsText(overflow ? " (the mark stack overflowed)" : "");
             // (a thread still running at the end, a thread pool's idle workers above all, holds objects on its stack and in its thread statics, which
             // are no root here: what only they reach shows as not reachable)
-            MsText("; threads still running "); MsNum(Threads.LiveCount()); MsEnd();
+            MsText("; threads still running "); MsNum(Threads.LiveCount()); MsText(parked ? "" : " (they did not all stop at a safe point)"); MsEnd();
+            if (s_msThrN > 0) Threads.ResumeAll();
+        }
+
+        /// <summary>The pass reads the heap while the workers still running would change it: a worker going idle makes its
+        /// LowLevelLifoSemaphore's blocker node (held in a wasm local only until it is stored in its thread statics and on the
+        /// semaphore's stack) after its thread statics were read and before the semaphore was (seen on t035 and c127: the node
+        /// reported unreachable, though at the report's end both held it). So the workers first stop at their next safe point
+        /// (Threads.ParkAll, the host's snapshot park), where what they hold is in memory; and no thread is between starting
+        /// and being counted, or between leaving the count and giving back its blocks (its thread statics being released).
+        /// False when they did not within two seconds (a worker that never reaches a safe point): the pass runs anyway.</summary>
+        static bool MsParkWorkers()
+        {
+            if (s_msThrN == 0) return true;
+            Threads.ParkAll();
+            long end = Engine.MonotonicNs() + 2_000_000_000L;
+            while (true)
+            {
+                int live = Threads.LiveCount();
+                if (Threads.ParkedCount() == live && MsThreadsNotEnded() == live) return true;
+                if (Engine.MonotonicNs() > end) return false;
+            }
+        }
+
+        /// <summary>The threads noted whose blocks are not back on the list of ended threads' (each block counted once: a
+        /// block reused by a later thread is that thread's).</summary>
+        static int MsThreadsNotEnded()
+        {
+            int n = 0;
+            RuntimeLock();
+            for (int i = 0; i < s_msThrN; i++)
+            {
+                int tls = ~Mem.LoadI32(s_msThr + i * 12 + 4);
+                bool again = false;
+                for (int j = i + 1; j < s_msThrN; j++) if (~Mem.LoadI32(s_msThr + j * 12 + 4) == tls) again = true;
+                if (!again && !Threads.TlsFinished(tls)) n++;
+            }
+            RuntimeUnlock();
+            return n;
         }
 
         static void MsRefs(string name)
@@ -2576,11 +2615,12 @@ namespace Il2Wasm.Runtime
         // caller: Hold before it returns, Take right after the call, which gives the count to the caller as an owned
         // base of the returned value, released at that value's last use. A take matches only the newest hold and only
         // when the returned address points into the held object, so a take after a call that held nothing takes
-        // nothing. A class of its own: its statics exist only in a module that uses it. S3: the ring must become per
-        // thread.)
+        // nothing. A class of its own: its statics exist only in a module that uses it. The ring is each thread's own:
+        // a hold and its take are on the thread that made the call, and two threads returning at once must not take
+        // each other's holds.)
         public static class ReturnKeepers
         {
-            static int s_hold0, s_hold1, s_hold2, s_hold3, s_holdN;
+            [System.ThreadStatic] static int s_hold0, s_hold1, s_hold2, s_hold3, s_holdN;
             /// <summary>Holds that pushed out an older one not taken yet (a bug: that object is then freed later than
             /// its last use; the checked build stops at it).</summary>
             public static int Overflows;
@@ -7093,22 +7133,10 @@ namespace Il2Wasm.Runtime
                 Free(olds, n * 4);
                 return;
             }
-            // (into a plain array whose one reference is the copying code's, a list's new array as it grows: nothing
-            // refers to it, so no element closes a cycle, and each is a plain counted store, as ArenaLinkOwned's. The
-            // array's elements are linked when it is stored where a cycle can close: ArenaJoin links what a joining
-            // object holds)
-            if (src != dst && !ThreadMode() && Mem.LoadI32(dst) == 1)
-            {
-                for (int k = 0; k < length; k++)
-                {
-                    int v = Mem.LoadI32(s + k * 4);
-                    Retain(Borrow<object>(v));
-                    int old = Mem.LoadI32(d + k * 4);
-                    Mem.StoreI32(d + k * 4, v);
-                    if (old != 0) Release(Borrow<object>(old));
-                }
-                return;
-            }
+            // (no plain copy into a plain array of count 1: that one reference need not be the copying code's. An
+            // array a plain object's field holds has count 1 too, and the copy reads it from the field without a count
+            // (Array.Copy(from, this.items, n)): an element that refers back to that object closes a cycle, which
+            // only the links see. A list's new array as it grows is ArenaGrowArray's, through List's GrowInto)
             bool back = src == dst && si < di;
             for (int k = 0; k < length; k++)
             {
@@ -7379,7 +7407,9 @@ namespace Il2Wasm.Runtime
         public static void LockTimeout(int owner) =>
             throw new System.InvalidOperationException("deadlock dump: thread " + Rt.ThreadId() + " waited for the runtime lock, held by thread " + owner);
         internal const int StackSize = 1 << 20;
-        static int s_nextId = 1;
+        // (1 is the finalizer thread's and 2 the main thread's, as under .NET 11: a thread the program starts is 3 or more,
+        // as under .NET with no JIT thread taking an id)
+        static int s_nextId = 2;
         static int s_spawned;
         /// <summary>True once a worker exists: waits use real time and wake on s_generation.</summary>
         public static bool Spawned => Atomic.Load32(ref s_spawned) != 0;

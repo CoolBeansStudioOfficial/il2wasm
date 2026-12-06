@@ -51,7 +51,20 @@ static class EndToEnd
         var stderr = p.StandardError.ReadToEndAsync();
         if (!p.WaitForExit(60_000)) { p.Kill(); return "(timed out)"; }
         var err = stderr.Result.Replace("\r\n", "\n");
-        // (an unhandled exception: the host's report, as .NET prints its first line)
+        // (an unhandled exception: the host's report, as .NET prints its first line: the oracle's has no stack, Build.Oracle)
+        if (err.Contains("Unhandled exception. ", StringComparison.Ordinal))
+        {
+            var kept = new List<string>();
+            bool inReport = false;
+            foreach (var line in err.Split('\n'))
+            {
+                if (line.StartsWith("Unhandled exception. ", StringComparison.Ordinal)) inReport = true;
+                else if (inReport && line.StartsWith("   at ", StringComparison.Ordinal)) continue;
+                else inReport = false;
+                kept.Add(line);
+            }
+            err = string.Join("\n", kept);
+        }
         return TakeHeapReport(stdout.Result.Replace("\r\n", "\n") + err);
     }
 
@@ -170,6 +183,7 @@ static class EndToEnd
         finally { if (stress) Environment.SetEnvironmentVariable("IL2WASM_GC_STRESS", oldStress); IlCompiler.NoThreads = oldNoThreads; Il2Wasm.IL.Ir.Constants.MemStats = oldMemStats; }
         if (Environment.GetEnvironmentVariable("IL2WASM_TEST_WARNINGS") == "1") foreach (var w in comp.Warnings.Distinct()) Console.WriteLine("   W: " + w);
         info = (comp.FinalTypes, module, comp.FinalEscape);
+        comp.CopyNativeLibraries(Build.Dir); // (a framework library's native side module, beside the module the host runs: libSystem.IO.Compression.Native's Brotli)
         return bytes;
     }
 

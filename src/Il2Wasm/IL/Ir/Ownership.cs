@@ -110,6 +110,10 @@ public static class Ownership
     /// <summary>The bases of each derived address, in definition order (an address of an address has its bases).
     /// Phis of addresses are not followed: an address carried around a loop does not keep its object; phis of byref-like
     /// values (spans) are.</summary>
+    /// <summary>Bases a call's result has besides its operands: the replaceable object its callee's address points into, read
+    /// again after the call by the plan (Memory/Plan.cs's reloads, docs/MEMORY-IR.md 7.4).</summary>
+    internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Node, List<Node>> ExtraBases = new();
+
     internal static void FindBases(Body body, Info info)
     {
         // (a variable of an address or a span (a local the IL stores a Span in, a ref local in the frame): everything
@@ -162,6 +166,7 @@ public static class Ownership
                             if (IsRef(a) && a.Op is not (Opc.LdNull or Opc.LdStr)) (l ??= []).Add(a);
                             else if (info.Bases.TryGetValue(a, out var ab)) (l ??= []).AddRange(ab);
                         }
+                    if (n.Op == Opc.Call && ExtraBases.TryGetValue(n, out var eb) && eb.All(x => x.Block == b && b.Code.Contains(x))) (l ??= []).AddRange(eb);
                     if (l == null) continue;
                     var d = l.Distinct().ToList();
                     if (!info.Bases.TryGetValue(n, out var old) || old.Count != d.Count) { info.Bases[n] = d; changed = true; }

@@ -108,7 +108,7 @@ public static class IntrinsicSignatures
         // and there are no threads (S1, IlCompiler.cs's intrinsic cases: drops, a 0): nothing to write or release. When
         // S2/S3 lower them for real they go back to RawRelease (old values cleared or moved) and RunsCode (a
         // finalizer)
-        (Pure, "Rt.ArenaClearObject Rt.ArrayGrow Rt.MoveRefs Rt.ReleaseThreadStatics Rt.WeakDying Rt.PartWeak Rt.ArenaFreeObject Rt.ArenaFinalizeObject"),
+        (Pure, "Rt.ArenaClearObject Rt.ArrayGrow Rt.MoveRefs Rt.ReleaseThreadStatics Rt.FinSwap Rt.WeakDying Rt.PartWeak Rt.ArenaFreeObject Rt.ArenaFinalizeObject"),
         // runs code the compiler does not see as an edge: first-chance handlers, a delegate
         (RunsCode, "Rt.FirstChance Rt.DynamicInvokeRaw Rt.DynamicArguments"),
         // ---- Atomic (15): through ref int / ref long

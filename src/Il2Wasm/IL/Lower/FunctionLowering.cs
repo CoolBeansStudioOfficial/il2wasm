@@ -22,6 +22,8 @@ sealed partial class FunctionLowering
     /// without the call that checks them.</summary>
     readonly HashSet<Node> _inBounds;
     readonly Body _body;
+    /// <summary>The method lowered.</summary>
+    internal MethodDesc Method => _body.Method;
     readonly MethodPlan _own;
     readonly WasmFunction _fn;
     readonly Emitter E;
@@ -229,7 +231,8 @@ sealed partial class FunctionLowering
         // (a handler around the body when the function holds counts an exception must let go; a frame alone is put
         // back where the exception is caught: RestoreFrame)
         FindGcRegions();
-        bool hasRefs = _own.CountedValues.Count > 0 || _frameObjOrder.Count > 0 || _gcRegions.Count > 0
+        FindUnwindFree();
+        bool hasRefs = _own.CountedValues.Any(v => !IsUnwindFree(v)) || _frameObjOrder.Count > 0 || _gcRegions.Count > 0
             || _body.Vars.Any(v => v.Kind == VK.Ref || v.Kind == VK.Struct && v.ArgIndex < 0 && Kinds.Counted(v.Type))
             || _fb >= 0 && NoSpAtCatch
             || !s_noArgCopyUnwind && _argSlot.Keys.Any(k => ArgCopyHoldsCounts(k.Item1, k.Item2));
@@ -265,7 +268,7 @@ sealed partial class FunctionLowering
             foreach (var v in _own.CountedValues)
             {
                 // (a borrowed value holds no count; a frame object's children go below)
-                if (!Holds(v) || _frameObj.ContainsKey(v)) continue;
+                if (!Holds(v) || _frameObj.ContainsKey(v) || IsUnwindFree(v)) continue;
                 if (v.Kind == VK.Struct) { Rc(v, RcCategory.Unwind); Get(v); StructCounts(v.Type!, false); }
                 else if (_local.TryGetValue(v, out int l)) { Rc(v, RcCategory.Unwind); E.Get(l); E.Call(ReleaseFn(v)); }
             }
@@ -381,7 +384,7 @@ sealed partial class FunctionLowering
         foreach (var n in b.Code)
         {
             // il-runtime: each operation's file and line, from the PDB (DebugInfo.cs)
-            if (n.ILOffset >= 0) { E.CurrentPos = C.PositionOf(n.Inl?.Method ?? _body.Method, n.ILOffset); C.LoweringPos = E.CurrentPos; E.CurrentInl = C.InlineScopeOf(n.Inl, _body.Method); }
+            if (n.ILOffset >= 0) { E.CurrentInl = C.InlineScopeOf(n.Inl, _body.Method); E.CurrentPos = C.NodePosition(n.Inl, _body.Method, n.ILOffset); C.LoweringPos = E.CurrentPos; }
             if (n.IsTerminator) { EmitTerminator(x, b, n, ctx); return; }
             EmitOp(n);
         }
@@ -499,8 +502,13 @@ sealed partial class FunctionLowering
     void Clear(Node v)
     {
         if (v.Kind == VK.Struct) { Get(v); E.I32(0); E.I32(SizeOfStruct(v.Type!)); E.Emit(WOp.MemoryFill); return; }
-        if (v.Kind == VK.Ref && v.Op is not (Opc.Const or Opc.LdNull or Opc.LdStr)) { E.I32(0); E.Set(L(v)); }
+        if (v.Kind == VK.Ref && v.Op is not (Opc.Const or Opc.LdNull or Opc.LdStr) && !IsUnwindFree(v)) { E.I32(0); E.Set(L(v)); }
     }
+
+    partial void FindUnwindFree();
+    /// <summary>v's count is never held at an operation that can throw (shift 2, FunctionLowering.Plan.cs).</summary>
+    partial void UnwindFree(Node v, ref bool free);
+    bool IsUnwindFree(Node v) { bool f = false; UnwindFree(v, ref f); return f; }
 
     // ---- GC-reported frame memory
     // (an idiom of the runtime's own code: `new GCFrameRegistration(p, n, areByRefs: false)` declares n object
@@ -561,14 +569,23 @@ sealed partial class FunctionLowering
         {
             if (tr.Handlers.Count != 1) throw new InvalidProgramException("a try with a finally and other handlers");
             int exn = E.AddLocal(ValType.ExnRef);
+            // il-runtime: the exception in flight, if it is the program's (0 for another, or on the way through)
+            int fobj = E.AddLocal(ValType.I32);
+            E.I32(0); E.Set(fobj);
             var after = E.Block();
+            var join = E.Block();
             var caught = E.Block(ValType.ExnRef);
-            E.TryTable(null, (3, null, caught));
+            var caughtObj = E.Block(new FuncType([], [ValType.I32, ValType.ExnRef]));
+            E.TryTable(null, (1, C.ExceptionTag, caughtObj), (3, null, caught));
             EmitLevel(new Level(tr, tr.Entry), (lv, after, exits));
             E.End();
             E.Br(after);
             E.End();
-            E.Set(exn); E.I32(-1); E.Set(lv);
+            E.Set(exn); E.Set(fobj); E.Br(join);
+            E.End();
+            E.Set(exn);
+            E.End();
+            E.I32(-1); E.Set(lv);
             RestoreFrame();
             // il-runtime: the first pass's decision for this exception, kept while the finally runs
             int savedRecord = E.AddLocal(ValType.I32), savedClause = E.AddLocal(ValType.I32);
@@ -578,7 +595,19 @@ sealed partial class FunctionLowering
             if (fin.Kind == RegionKind.Fault) { E.Get(lv); E.I32(-1); E.Op(WOp.I32Eq); E.If(); }
             var fend = E.Block();
             _finallyEnd[fin] = fend;
-            EmitLevel(new Level(fin, fin.Entry), null);
+            // il-runtime: an exception out of the finally takes the place of the one in flight, which goes (as a catch's)
+            {
+                int fx = E.AddLocal(ValType.ExnRef);
+                var fdone = E.Block();
+                var fcaught = E.Block(ValType.ExnRef);
+                E.TryTable(null, (3, null, fcaught));
+                EmitLevel(new Level(fin, fin.Entry), null);
+                E.End();
+                E.Br(fdone);
+                E.End();
+                E.Set(fx); E.Get(fobj); E.Call(C.Rt.Release); E.I32(0); E.Set(fobj); E.Get(fx); E.Op(WOp.ThrowRef);
+                E.End();
+            }
             E.End();
             if (fin.Kind == RegionKind.Fault) E.End();
             E.Get(lv); E.I32(-1); E.Op(WOp.I32Eq); E.If(); E.Get(savedRecord); E.Get(savedClause); E.Call(C.EhRestore); E.Get(exn); E.Op(WOp.ThrowRef); E.End();
@@ -740,6 +769,12 @@ sealed partial class FunctionLowering
                 if (n.A[0].Op is Opc.LdStr or Opc.LdNull) return;
                 // (a frame object's last use: its children go and its slot is emptied, 2.3)
                 if (_frameObj.ContainsKey(n.A[0])) { Rc(n, RcCategory.Naive); FrameDrop(n.A[0]); E.I32(0); E.Set(L(n.A[0])); return; }
+                if (IsUnwindFree(n.A[0]))
+                {
+                    // (a handler's entry releases what its try may hold; an exception never finds this value holding a count)
+                    if (_own.Categories[n] == RcCategory.Unwind) return;
+                    Rc(n, RcCategory.Naive); Get(n.A[0]); E.Call(ReleaseFn(n.A[0])); return;
+                }
                 Rc(n, RcCategory.Naive); Get(n.A[0]); E.Call(ReleaseFn(n.A[0])); E.I32(0); E.Set(L(n.A[0])); return;
             case Opc.CatchVal:
             {

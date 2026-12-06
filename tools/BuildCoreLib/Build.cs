@@ -187,8 +187,11 @@ static class Build
                 File.Copy(f, dst, true);
             n++;
         }
+        // (the native libraries the runtime's own libSystem.IO.Compression.Native has and the browser pack links: side modules, Native.cs;
+        // without them the library over them stays the pack's PlatformNotSupported one)
+        var native = NativeLibs.Run(outDir);
         // (the libraries built from dotnet/runtime's sources over the pack's PlatformNotSupported ones: Extra.cs)
-        ExtraLibs.Run(outDir);
+        ExtraLibs.Run(outDir, native ? [] : NativeLibs.Dependents);
         var list = Directory.EnumerateFiles(outDir).Where(f => f.EndsWith(".dll") || f.EndsWith(".pdb") || f.EndsWith(".txt") && !f.EndsWith("framework.txt") && !f.EndsWith("corelib-errors.txt"))
             .Order(StringComparer.Ordinal)
             .Select(f => $"{Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(f)))}  {new FileInfo(f).Length,9}  {Path.GetFileName(f)}");
@@ -203,6 +206,29 @@ static class Build
 /// UpstreamSources.Ensure makes it (the same cache).</summary>
 static class Sources
 {
+    /// <summary>A directory of the sources (all of it: native libraries' C files), fetched into the clone the same way.</summary>
+    public static void EnsureDir(string root, string dir)
+    {
+        if (File.Exists(Path.Combine(root, dir, ".fetched"))) return;
+        if (Environment.GetEnvironmentVariable("IL2WASM_RUNTIME_SOURCES") is { Length: > 0 }) { if (Directory.Exists(Path.Combine(root, dir))) return; throw new ToolException($"{dir} is missing from IL2WASM_RUNTIME_SOURCES"); }
+        Directory.CreateDirectory(Path.GetDirectoryName(root)!);
+        using var guard = Lock(root + ".lock");
+        var patterns = "/" + dir.Replace('\\', '/').Trim('/') + "/\n";
+        if (!Directory.Exists(Path.Combine(root, ".git")))
+        {
+            Git(null, null, "clone", "--filter=blob:none", "--no-checkout", "--depth", "1", "--branch", Build.Tag, "https://github.com/dotnet/runtime.git", root);
+            Git(root, null, "config", "core.longpaths", "true");
+            Git(root, patterns, "sparse-checkout", "set", "--no-cone", "--stdin");
+            Git(root, null, "checkout", Build.Tag);
+        }
+        else
+        {
+            Git(root, patterns, "sparse-checkout", "add", "--stdin");
+            Git(root, null, "sparse-checkout", "reapply");
+        }
+        File.WriteAllText(Path.Combine(root, dir, ".fetched"), "");
+    }
+
     public static void Ensure(string root, List<string> files)
     {
         var missing = files.Where(f => !File.Exists(Path.Combine(root, f))).ToList();
