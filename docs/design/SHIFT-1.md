@@ -418,6 +418,7 @@ once it lands (it removes the rounds; its own target is "no program slower than 
 | Stale cache after a compiler rebuild | the compiler MVID is in the configuration key |
 | The threaded restart doubles the self-build's import work | shift 6 owns the restart; the threaded configuration's entries are persisted, so a warm self-build pays neither configuration's imports |
 | Shifts 2 and 6 change `MethodSummary`, `ImportFacts` and the solution's read surface while shift 1 serializes them | codec field-coverage tests fail on any new field; piece 3 starts only on shift 2's interface; the compiler MVID keys the store |
+| The self-hosted compiler's store goes through host/fs.mjs | Checked by reading the code (06 Dec). The store uses only create-exclusive (O_EXCL), rename, unlink, mkdir, readdir, stat and positional reads, and host/fs.mjs has all of them. FLock is a no-op in the runtime, and the store doesn't rely on locks. One caveat: the host's random_seed is a constant (host/engine.mjs), so Guid.NewGuid gives the same sequence in every self-hosted process. Two self-hosted compiles finishing in the same millisecond would pick the same segment and .tmp name. CreateNew then fails for one of them, which loses that compile's new entries with a warning but corrupts nothing. Still to do: a real self-hosted cold and warm run once piece 2 lands |
 | Interfaces between shifts move while pieces are built | §4.4 is agreed with design-lead-6 in the lead thread before shift 6 freezes its API; §4.3's routing is shift 6's to write |
 
 ## 9. Measurement wrapper
